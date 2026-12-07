@@ -12,6 +12,7 @@ a simple, modern GTK 4 look.
 ## Features
 
 - Folder tree and a thumbnail grid that stays smooth with tens of thousands of files
+- Folders appear at once, complete and in order, from a saved listing; new files (a screenshot, a copy from Files) show up without a reload
 - Home folders, every drive and your phone in the folder tree; drives mount when you open them
 - Persistent thumbnail cache; JPEGs use their embedded or scaled-down previews
 - Fullscreen viewer: shrink-to-fit, zoom (also below fit) and pan, next and previous items preloaded
@@ -34,11 +35,11 @@ a simple, modern GTK 4 look.
 Both packages are on the
 [Releases](https://github.com/WastedLookz/FastViz/releases) page.
 
-**Flatpak** (most distributions): download `fastviz_0.7.0_x86_64.flatpak` and
+**Flatpak** (most distributions): download `fastviz_0.8.0_x86_64.flatpak` and
 open it in Software, or install it from a terminal:
 
 ```sh
-flatpak install --user ./fastviz_0.7.0_x86_64.flatpak
+flatpak install --user ./fastviz_0.8.0_x86_64.flatpak
 ```
 
 It needs [Flathub](https://flathub.org/setup) set up, for the GNOME runtime it
@@ -47,10 +48,10 @@ install the next release's file the same way.
 
 **Debian package** for **Ubuntu 24.04** and distributions based on it (Zorin
 OS 18, Linux Mint 22, Pop!_OS 24.04), using the system's GTK, mpv and FFmpeg:
-download `fastviz_0.7.0-1_amd64.deb` and open it, or:
+download `fastviz_0.8.0-1_amd64.deb` and open it, or:
 
 ```sh
-sudo apt install ./fastviz_0.7.0-1_amd64.deb
+sudo apt install ./fastviz_0.8.0-1_amd64.deb
 ```
 
 **Arch Linux** and distributions based on it: `packaging/aur/PKGBUILD` builds
