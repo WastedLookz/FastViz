@@ -31,15 +31,15 @@
   <screenshots>
     <screenshot type="default">
       <caption>Folder tree and thumbnail grid</caption>
-      <image>https://raw.githubusercontent.com/WastedLookz/FastViz/v0.8.0/data/screenshots/main.png</image>
+      <image>https://raw.githubusercontent.com/WastedLookz/FastViz/v0.8.1/data/screenshots/main.png</image>
     </screenshot>
     <screenshot>
       <caption>Fullscreen viewer with the info overlay</caption>
-      <image>https://raw.githubusercontent.com/WastedLookz/FastViz/v0.8.0/data/screenshots/viewer.png</image>
+      <image>https://raw.githubusercontent.com/WastedLookz/FastViz/v0.8.1/data/screenshots/viewer.png</image>
     </screenshot>
     <screenshot>
       <caption>Larger thumbnails</caption>
-      <image>https://raw.githubusercontent.com/WastedLookz/FastViz/v0.8.0/data/screenshots/grid.png</image>
+      <image>https://raw.githubusercontent.com/WastedLookz/FastViz/v0.8.1/data/screenshots/grid.png</image>
     </screenshot>
   </screenshots>
   <url type="homepage">https://github.com/WastedLookz/FastViz</url>
@@ -61,6 +61,18 @@
   </requires>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.8.1" date="2026-12-07">
+      <description>
+        <ul>
+          <li>Opening a folder you have visited before checks it for changes faster</li>
+          <li>iPhone photos (HEIC) show their right size and date taken without waiting for their thumbnails</li>
+          <li>Renaming a file to change only its capital letters works on drives that ignore case</li>
+          <li>A taken folder name such as "2026.12 Trip" becomes "2026.12 Trip (2)"</li>
+          <li>Rotating a JPEG whose EXIF data sits far into the file turns it from its current orientation</li>
+          <li>Safer handling of damaged MP4, MOV, PNG and TIFF files when rotating or cropping</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.8.0" date="2026-12-07">
       <description>
         <ul>
