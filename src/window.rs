@@ -2,6 +2,7 @@
 //! thumbnail grid and status bar.
 
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -10,6 +11,7 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 
 use crate::accent::{self, Accent};
+use crate::cache;
 use crate::grid::{self, Grid};
 use crate::loader::Thumbnailer;
 use crate::media::Kind;
@@ -21,6 +23,7 @@ use crate::storage;
 use crate::trace;
 use crate::tree::FolderTree;
 use crate::viewer::{SlideshowOptions, Viewer};
+use crate::watch::FolderWatch;
 
 mod files;
 mod fullscreen;
@@ -96,6 +99,22 @@ pub struct Window {
     slideshow: Cell<SlideshowOptions>,
     /// A file opened from outside, shown once the folder scan lists it.
     pending_open: RefCell<Option<PathBuf>>,
+    /// Watches the open folder for changes made by other apps.
+    watch: RefCell<Option<FolderWatch>>,
+    /// Paths the watch reported, to be checked once no scan or file
+    /// operation is running (those update the grid themselves) and the last
+    /// check is done.
+    changed: RefCell<HashSet<PathBuf>>,
+    checking: Cell<bool>,
+    /// A check is scheduled for paths that had to wait for the viewer's edits.
+    recheck_queued: Cell<bool>,
+    /// File operations running.
+    ops_running: Cell<u32>,
+    /// The scanned folder whose listing the grid holds, and whether it has
+    /// hidden files; `None` until its scan is done (or if it failed).
+    listed: RefCell<Option<(PathBuf, bool)>>,
+    /// The grid differs from the folder's saved listing.
+    listing_dirty: Cell<bool>,
 }
 
 impl Window {
@@ -347,6 +366,13 @@ impl Window {
             accent: Cell::new(settings.accent),
             slideshow: Cell::new(slideshow),
             pending_open: RefCell::default(),
+            watch: RefCell::default(),
+            changed: RefCell::default(),
+            checking: Cell::new(false),
+            recheck_queued: Cell::new(false),
+            ops_running: Cell::new(0),
+            listed: RefCell::default(),
+            listing_dirty: Cell::new(false),
         });
         this.setup_actions(&settings);
         this.setup_file_actions();
@@ -754,6 +780,12 @@ impl Window {
             move |item| this.meta_arrived(item)
         ));
 
+        self.store.connect_items_changed(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_, _, _, _| this.listing_dirty.set(true)
+        ));
+
         self.tree.connect_selected(glib::clone!(
             #[weak(rename_to = this)]
             self,
@@ -805,6 +837,7 @@ impl Window {
         let this = self.clone();
         self.window.connect_close_request(move |_| {
             this.save_settings();
+            this.save_listing(true);
             // Or the hidden viewer window would keep the app running.
             this.viewer_window.destroy();
             glib::Propagation::Proceed
@@ -868,6 +901,11 @@ impl Window {
         if let Some(task) = self.scan_task.take() {
             task.abort();
         }
+        // Changes made while it was open, for the next visit.
+        self.save_listing(false);
+        self.listed.replace(None);
+        self.watch.take();
+        self.changed.borrow_mut().clear();
         // A shuffle is for the folder it was asked in.
         self.end_shuffle();
         // A search is for the folder it was typed in.
@@ -895,7 +933,8 @@ impl Window {
 
         trace!("scan start: {}", path.display());
         let started = Instant::now();
-        let scan = scan::start(path, self.show_hidden.get());
+        let hidden = self.show_hidden.get();
+        let scan = scan::start(path.clone(), hidden);
         let weak = Rc::downgrade(self);
         let task = glib::spawn_future_local(async move {
             let mut first = true;
@@ -904,6 +943,23 @@ impl Window {
                     return;
                 };
                 match msg {
+                    ScanMsg::Listing(entries) => {
+                        let count = entries.len();
+                        this.add_entries(entries);
+                        // It is what the cache has.
+                        this.listing_dirty.set(false);
+                        this.open_pending();
+                        trace!(
+                            "scan: listing of {count} items shown after {:.1} ms",
+                            started.elapsed().as_secs_f64() * 1e3
+                        );
+                    }
+                    ScanMsg::Opened => this.start_watch(&path),
+                    ScanMsg::Changes { found, gone } => {
+                        // The scan's own view of these paths: nothing to wait for.
+                        this.update_items(found, &gone);
+                        this.open_pending();
+                    }
                     ScanMsg::Batch(entries) => {
                         if first {
                             first = false;
@@ -928,6 +984,9 @@ impl Window {
                             this.store.n_items(),
                             started.elapsed().as_secs_f64() * 1e3
                         );
+                        if result.is_ok() {
+                            this.listed.replace(Some((path.clone(), hidden)));
+                        }
                         this.scan_done(result);
                         return;
                     }
@@ -1037,6 +1096,15 @@ impl Window {
         self.scanning.set(false);
         self.update_count_status();
         let startup = self.startup.replace(false);
+        if result.is_err() && self.store.n_items() > 0 {
+            // The saved listing of a folder that can't be opened now.
+            self.store.remove_all();
+            self.totals.set([(0, 0); 4]);
+            self.update_count_status();
+        }
+        // Saved for next time if the scan found it different.
+        self.save_listing(false);
+        self.check_changed();
         match result {
             // The remembered folder is gone (e.g. its drive isn't mounted): use Home.
             Err(_) if startup => {
@@ -1049,6 +1117,235 @@ impl Window {
                 self.stack.set_visible_child(&self.empty);
             }
             Ok(()) => self.update_empty(),
+        }
+    }
+
+    /// Starts watching the open folder (once the scan has opened it, so the
+    /// watch's path lookup on the UI thread can't wait on a sleeping drive).
+    fn start_watch(self: &Rc<Self>, dir: &Path) {
+        if self.current.borrow().as_deref() != Some(dir) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let watch = FolderWatch::new(dir, move |paths| {
+            if let Some(this) = weak.upgrade() {
+                this.changed.borrow_mut().extend(paths);
+                this.check_changed();
+            }
+        });
+        self.watch.replace(watch);
+    }
+
+    /// Looks at the paths the watch reported (one stat each, on a worker)
+    /// and updates the grid, unless a scan or file operation is running:
+    /// then once it is done.
+    fn check_changed(self: &Rc<Self>) {
+        if self.scanning.get() || self.ops_running.get() > 0 || self.checking.get() {
+            return;
+        }
+        let paths: Vec<PathBuf> = {
+            let mut changed = self.changed.borrow_mut();
+            // Files the viewer is rotating or cropping: it replaces their items itself.
+            let (wait, now): (HashSet<PathBuf>, HashSet<PathBuf>) = changed
+                .drain()
+                .partition(|path| self.viewer.is_editing(path));
+            *changed = wait;
+            now.into_iter().collect()
+        };
+        if !self.changed.borrow().is_empty() && !self.recheck_queued.replace(true) {
+            glib::timeout_add_local_once(
+                Duration::from_secs(1),
+                glib::clone!(
+                    #[weak(rename_to = this)]
+                    self,
+                    move || {
+                        this.recheck_queued.set(false);
+                        this.check_changed();
+                    }
+                ),
+            );
+        }
+        if paths.is_empty() {
+            return;
+        }
+        self.checking.set(true);
+        let folder = self.current.borrow().clone();
+        let show_hidden = self.show_hidden.get();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let checked = gio::spawn_blocking(move || {
+                let mut found = Vec::new();
+                let mut gone = Vec::new();
+                for path in paths {
+                    match scan::entry_for(&path) {
+                        Some(entry) if show_hidden || !scan::is_hidden(&entry.name) => {
+                            found.push(entry);
+                        }
+                        _ => gone.push(path),
+                    }
+                }
+                (found, gone)
+            })
+            .await;
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            this.checking.set(false);
+            if let Ok((found, gone)) = checked
+                && *this.current.borrow() == folder
+            {
+                trace!("watch: {} found, {} gone", found.len(), gone.len());
+                this.update_items(found, &gone);
+            }
+            this.check_changed();
+        });
+    }
+
+    /// Brings the grid in line with the disk for some paths: each `found`
+    /// entry is added, or replaces the item at its path if that differs
+    /// (date, size, kind); items at `gone` paths are removed. Files the
+    /// viewer is editing are left to it.
+    fn update_items(&self, found: Vec<scan::Entry>, gone: &[PathBuf]) {
+        let present: HashMap<PathBuf, FileItem> = self
+            .store
+            .iter::<FileItem>()
+            .flatten()
+            .map(|item| (item.entry().path.clone(), item))
+            .collect();
+        let mut remove: HashSet<PathBuf> = gone
+            .iter()
+            .filter(|path| present.contains_key(*path) && !self.viewer.is_editing(path))
+            .cloned()
+            .collect();
+        let mut replaced: Vec<FileItem> = Vec::new();
+        let mut added = Vec::new();
+        for entry in found {
+            match present.get(&entry.path) {
+                None => added.push(entry),
+                Some(old) if old.entry().signature() != entry.signature() => {
+                    if self.viewer.is_editing(&entry.path) {
+                        continue;
+                    }
+                    remove.insert(entry.path.clone());
+                    replaced.push(old.clone());
+                    added.push(entry);
+                }
+                Some(_) => {}
+            }
+        }
+        if remove.is_empty() && added.is_empty() {
+            return;
+        }
+        trace!(
+            "grid: {} added, {} replaced, {} removed",
+            added.len() - replaced.len(),
+            replaced.len(),
+            remove.len() - replaced.len()
+        );
+        // Replaced items stay selected.
+        let reselect: HashSet<PathBuf> = if replaced.is_empty() {
+            HashSet::new()
+        } else {
+            let selected = self.selection.selection();
+            gtk::BitsetIter::init_first(&selected)
+                .map(|(iter, first)| {
+                    std::iter::once(first)
+                        .chain(iter)
+                        .filter_map(|p| self.selection.item(p).and_downcast::<FileItem>())
+                        .map(|item| item.entry().path.clone())
+                        .filter(|path| remove.contains(path))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let gone_folders: Vec<PathBuf> = remove
+            .iter()
+            .filter(|path| present[*path].entry().kind == Kind::Folder)
+            .cloned()
+            .collect();
+        let new_folders: Vec<PathBuf> = added
+            .iter()
+            .filter(|e| e.kind == Kind::Folder)
+            .map(|e| e.path.clone())
+            .collect();
+
+        self.keeping_top(|| {
+            // In runs, back to front: a whole folder deleted elsewhere is one change.
+            let mut run_end = None;
+            for index in (0..=self.store.n_items()).rev() {
+                let removing = index > 0
+                    && self
+                        .store
+                        .item(index - 1)
+                        .and_downcast::<FileItem>()
+                        .is_some_and(|item| {
+                            let gone = remove.contains(&item.entry().path);
+                            if gone {
+                                self.tally([item.entry()], true);
+                            }
+                            gone
+                        });
+                match (removing, run_end) {
+                    (true, None) => run_end = Some(index),
+                    (false, Some(end)) => {
+                        self.store.splice(index, end - index, &[] as &[FileItem]);
+                        run_end = None;
+                    }
+                    _ => {}
+                }
+            }
+            self.tally(&added, false);
+            let items: Vec<FileItem> = added.into_iter().map(FileItem::new).collect();
+            self.thumbnailer.register(&items);
+            // Dimensions and dates for the status bar and metadata sorts.
+            self.thumbnailer.want_metadata(&items);
+            self.store.extend_from_slice(&items);
+            for old in &replaced {
+                if let Some(new) = items.iter().find(|i| i.entry().path == old.entry().path) {
+                    self.viewer.item_replaced(old, new);
+                }
+            }
+            for path in &reselect {
+                let position = (0..self.selection.n_items()).find(|&p| {
+                    self.selection
+                        .item(p)
+                        .and_downcast::<FileItem>()
+                        .is_some_and(|item| &item.entry().path == path)
+                });
+                if let Some(position) = position {
+                    self.selection.select_item(position, false);
+                }
+            }
+        });
+        self.tree.update_folders(&new_folders, &gone_folders);
+        self.update_count_status();
+        self.update_empty();
+    }
+
+    /// Saves the open folder's listing for its next visit if it changed;
+    /// `now` writes it on this thread (when the app closes).
+    fn save_listing(&self, now: bool) {
+        let Some((dir, hidden)) = self.listed.borrow().clone() else {
+            return;
+        };
+        if !self.listing_dirty.replace(false) {
+            return;
+        }
+        // Not the subfolder search's results.
+        let items: Vec<FileItem> = self.store.iter::<FileItem>().flatten().collect();
+        let data = scan::encode_listing(
+            items
+                .iter()
+                .map(FileItem::entry)
+                .filter(|e| e.path.parent() == Some(dir.as_path())),
+        );
+        trace!("listing saved: {} ({} bytes)", dir.display(), data.len());
+        if now {
+            if let Err(e) = cache::save_listing(&dir, hidden, &data) {
+                eprintln!("Couldn't save the folder listing: {e}");
+            }
+        } else {
+            self.thumbnailer.save_listing(dir, hidden, data);
         }
     }
 
@@ -1162,6 +1459,8 @@ impl Window {
                     ScanMsg::Done(_) => {
                         this.sub_running.set(false);
                     }
+                    // Only folder scans send these.
+                    ScanMsg::Listing(_) | ScanMsg::Opened | ScanMsg::Changes { .. } => {}
                 }
                 this.update_count_status();
                 this.update_empty();

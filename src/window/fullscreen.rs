@@ -49,8 +49,15 @@ impl Window {
     /// a fresh one (new size and thumbnail; the date is kept, so it stays in
     /// place). `None` if it isn't in the open folder any more.
     fn replace_edited(&self, old: &FileItem, entry: scan::Entry) -> Option<FileItem> {
+        let at = |i| self.store.item(i).and_downcast::<FileItem>();
         let index = (0..self.store.n_items())
-            .find(|&i| self.store.item(i).as_ref() == Some(old.upcast_ref()))?;
+            .find(|&i| at(i).as_ref() == Some(old))
+            // Or a newer item for its file (the folder scan found it changed).
+            .or_else(|| {
+                (0..self.store.n_items())
+                    .find(|&i| at(i).is_some_and(|item| item.entry().path == entry.path))
+            })?;
+        let old = at(index)?;
         self.thumbnailer.file_changed(&entry.path);
         self.tally([old.entry()], true);
         self.tally([&entry], false);

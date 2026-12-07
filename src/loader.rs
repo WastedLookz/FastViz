@@ -752,6 +752,13 @@ impl Thumbnailer {
         let _ = self.writer.send(cache::Write::Forget(path.to_owned()));
     }
 
+    /// Stores a folder's listing (`scan::encode_listing`) for its next visit.
+    pub fn save_listing(&self, dir: std::path::PathBuf, hidden: bool, data: Vec<u8>) {
+        let _ = self
+            .writer
+            .send(cache::Write::Listing { dir, hidden, data });
+    }
+
     pub fn set_viewport(&self, scroller: &gtk::ScrolledWindow) {
         self.viewport.replace(Some(scroller.downgrade()));
     }
@@ -963,13 +970,14 @@ impl Thumbnailer {
         let mut tiles = Vec::new();
         for (&id, (tile, list_item)) in self.bound.borrow().iter() {
             if let (Some(tile), Some(list_item)) = (tile.upgrade(), list_item.upgrade()) {
-                tiles.push((id, tile, list_item.position() / columns));
+                let position = list_item.position();
+                tiles.push((id, tile, position / columns, position % columns));
             }
         }
         let mapped: Vec<(u32, f32, f32)> = tiles
             .iter()
-            .filter(|(_, tile, _)| tile.is_mapped())
-            .filter_map(|(_, tile, row)| {
+            .filter(|(_, tile, _, _)| tile.is_mapped())
+            .filter_map(|(_, tile, row, _)| {
                 let bounds = tile.compute_bounds(&viewport)?;
                 Some((*row, bounds.y(), bounds.height()))
             })
@@ -997,7 +1005,7 @@ impl Thumbnailer {
         let mut wanted: Vec<(Job, u32)> = Vec::new();
         {
             let items = self.items.borrow();
-            for (id, tile, row) in &tiles {
+            for (id, tile, row, column) in &tiles {
                 let Some(item) = items.get(id).and_then(|i| i.upgrade()) else {
                     continue;
                 };
@@ -1024,11 +1032,14 @@ impl Thumbnailer {
                     continue;
                 }
                 let priority = if on_screen {
-                    if leading > 0.0 {
+                    let row_order = if leading > 0.0 {
                         (height - top).max(0.0) as u32
                     } else {
                         top.max(0.0) as u32
-                    }
+                    };
+                    // Left to right within a row, so they fill in reading
+                    // order rather than in whatever order the workers pick.
+                    (row_order << 7) | (*column).min(127)
                 } else {
                     let distance = if top >= height {
                         top - height

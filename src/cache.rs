@@ -43,6 +43,18 @@ const SCHEMA: &str = "
     );
 ";
 
+/// Folder listings as last seen (`scan::encode_listing`), so a folder shows
+/// at once, complete and sorted, while its scan checks it. Added without a
+/// schema bump: older builds would drop every thumbnail on a version change.
+const LISTING_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS listing (
+        dir BLOB NOT NULL,
+        hidden INTEGER NOT NULL,
+        data BLOB NOT NULL,
+        PRIMARY KEY (dir, hidden)
+    );
+";
+
 /// Identifies one version of a file.
 #[derive(Clone, Debug)]
 pub struct Key {
@@ -83,12 +95,41 @@ pub fn open() -> rusqlite::Result<Connection> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version != SCHEMA_VERSION {
-        tx.execute_batch("DROP TABLE IF EXISTS thumb; DROP TABLE IF EXISTS meta;")?;
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS thumb; DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS listing;",
+        )?;
         tx.execute_batch(SCHEMA)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
+    tx.execute_batch(LISTING_SCHEMA)?;
     tx.commit()?;
     Ok(conn)
+}
+
+/// The listing of `dir` saved by `Write::Listing` (made with hidden files
+/// shown or not), if any.
+pub fn listing(conn: &Connection, dir: &Path, hidden: bool) -> Option<Vec<u8>> {
+    conn.prepare_cached("SELECT data FROM listing WHERE dir = ?1 AND hidden = ?2")
+        .and_then(|mut stmt| {
+            stmt.query_row(params![dir.as_os_str().as_bytes(), hidden], |row| {
+                row.get(0)
+            })
+            .optional()
+        })
+        .ok()
+        .flatten()
+}
+
+/// Saves a folder listing now, on this thread (when the app closes; the
+/// writer thread may not get to it before the process ends).
+pub fn save_listing(dir: &Path, hidden: bool, data: &[u8]) -> rusqlite::Result<()> {
+    store_listing(&open()?, dir, hidden, data)
+}
+
+fn store_listing(conn: &Connection, dir: &Path, hidden: bool, data: &[u8]) -> rusqlite::Result<()> {
+    conn.prepare_cached("INSERT OR REPLACE INTO listing (dir, hidden, data) VALUES (?1, ?2, ?3)")?
+        .execute(params![dir.as_os_str().as_bytes(), hidden, data])?;
+    Ok(())
 }
 
 /// Drops everything cached about `path` now (it was edited in place, maybe
@@ -230,6 +271,12 @@ pub enum Write {
     Rename { from: PathBuf, to: PathBuf },
     /// A file changed in place: drop its rows (after any writes queued before).
     Forget(PathBuf),
+    /// A folder's listing, as `cache::listing` gives it back.
+    Listing {
+        dir: PathBuf,
+        hidden: bool,
+        data: Vec<u8>,
+    },
 }
 
 /// Starts the single writer thread; send it rows to store.
@@ -255,6 +302,20 @@ fn rename(conn: &Connection, from: &Path, to: &Path) -> rusqlite::Result<()> {
             new.extend_from_slice(&old[from.len()..]);
             update.execute(params![old, new])?;
         }
+    }
+    // Listings of the folder and of the folders inside it.
+    let mut dirs: Vec<Vec<u8>> = vec![from.to_vec()];
+    let mut stmt =
+        conn.prepare_cached("SELECT DISTINCT dir FROM listing WHERE dir >= ?1 AND dir < ?2")?;
+    for dir in stmt.query_map(params![low, high], |row| row.get::<_, Vec<u8>>(0))? {
+        dirs.push(dir?);
+    }
+    let mut update =
+        conn.prepare_cached("UPDATE OR REPLACE listing SET dir = ?2 WHERE dir = ?1")?;
+    for old in dirs {
+        let mut new = to.to_vec();
+        new.extend_from_slice(&old[from.len()..]);
+        update.execute(params![old, new])?;
     }
     Ok(())
 }
@@ -298,6 +359,7 @@ fn store(conn: &mut Connection, batch: Vec<Write>) -> rusqlite::Result<()> {
     for write in batch {
         match write {
             Write::Rename { from, to } => rename(&tx, &from, &to)?,
+            Write::Listing { dir, hidden, data } => store_listing(&tx, &dir, hidden, &data)?,
             Write::Forget(path) => {
                 let path = path.as_os_str().as_bytes();
                 tx.execute("DELETE FROM thumb WHERE path = ?1", params![path])?;

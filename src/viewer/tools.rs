@@ -535,6 +535,16 @@ impl Viewer {
                 .any(|job| job.item.id() == id && matches!(job.edit, Edit::Crop(_)))
     }
 
+    /// Whether the file at `path` has edits waiting or being written: its
+    /// grid item is replaced once they are done.
+    pub fn is_editing(&self, path: &std::path::Path) -> bool {
+        self.running
+            .borrow()
+            .iter()
+            .chain(self.edits.borrow().iter())
+            .any(|job| job.item.entry().path == path)
+    }
+
     /// Turns the current item `turns` quarter turns clockwise: on screen
     /// now, in its file as soon as the edits before it are done.
     pub(super) fn rotate(&self, turns: u8) {

@@ -21,6 +21,7 @@ mod tree;
 mod turbojpeg;
 mod video;
 mod viewer;
+mod watch;
 mod window;
 
 use std::cell::RefCell;

@@ -6,7 +6,7 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
@@ -709,7 +709,10 @@ impl Window {
         };
         let reports = fileops::start(op);
         let weak = Rc::downgrade(self);
+        self.ops_running.set(self.ops_running.get() + 1);
+        let running = OpRunning(weak.clone());
         glib::spawn_future_local(async move {
+            let _running = running;
             let mut pending = Pending::default();
             let mut gone: Vec<PathBuf> = Vec::new();
             let mut new_folders: Vec<PathBuf> = Vec::new();
@@ -925,6 +928,22 @@ impl Window {
                 .timeout(8)
                 .build();
             self.toast(toast);
+        }
+    }
+}
+
+/// Counts a file operation as running until it is dropped. The folder
+/// watch waits meanwhile: the operation updates the grid itself, and the
+/// watch then finds those paths as they are.
+struct OpRunning(Weak<Window>);
+
+impl Drop for OpRunning {
+    fn drop(&mut self) {
+        if let Some(window) = self.0.upgrade() {
+            window
+                .ops_running
+                .set(window.ops_running.get().saturating_sub(1));
+            window.check_changed();
         }
     }
 }

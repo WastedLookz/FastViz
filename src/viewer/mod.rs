@@ -663,8 +663,36 @@ impl Viewer {
         if self.slideshow.borrow().is_some() {
             return self.slideshow_neighbor(step);
         }
-        let start = self.locate()?;
-        self.media_from(i64::from(start) + step, step)
+        match self.locate() {
+            Some(start) => self.media_from(i64::from(start) + step, step),
+            // It left the grid (another app deleted it): its neighbors are
+            // around where it was.
+            None if self.current.borrow().is_some() => {
+                let gap = i64::from(self.position.get());
+                self.media_from(if step > 0 { gap } else { gap - 1 }, step)
+            }
+            None => None,
+        }
+    }
+
+    /// Another app changed `old`'s file and the grid has `new` in its place:
+    /// if it is on screen, the new version is decoded (the old one stays up
+    /// until then).
+    pub fn item_replaced(&self, old: &FileItem, new: &FileItem) {
+        if !self.is_open() {
+            return;
+        }
+        self.slideshow_replace(old, new);
+        self.cache.borrow_mut().remove(&old.id());
+        if self.details_for.get() == old.id() {
+            self.details_for.set(0);
+        }
+        if self.current.borrow().as_ref() == Some(old) {
+            self.current.replace(Some(new.clone()));
+            self.locate();
+            self.update_overlays();
+            self.request();
+        }
     }
 
     /// Where `item` is in the grid now.
