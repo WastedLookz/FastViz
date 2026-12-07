@@ -548,10 +548,16 @@ impl Job {
                     }
                 }
                 Kind::Video => {
-                    if !has_meta && let Some(meta) = crate::video::probe(path, format) {
-                        send(Update::Meta(meta));
-                    }
-                    if let Some(seconds) = crate::video::duration(path) {
+                    if !has_meta {
+                        if let Some((meta, duration)) =
+                            crate::video::probe_with_duration(path, format)
+                        {
+                            send(Update::Meta(meta));
+                            if let Some(seconds) = duration {
+                                send(Update::Duration(seconds));
+                            }
+                        }
+                    } else if let Some(seconds) = crate::video::duration(path) {
                         send(Update::Duration(seconds));
                     }
                 }

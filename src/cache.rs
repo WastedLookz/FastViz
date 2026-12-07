@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -76,14 +77,27 @@ pub fn path() -> PathBuf {
 }
 
 pub fn open() -> rusqlite::Result<Connection> {
+    static READY: AtomicBool = AtomicBool::new(false);
+    static SETUP: Mutex<()> = Mutex::new(());
+    let path = path();
+    if READY.load(Ordering::Acquire) {
+        let conn = Connection::open(&path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        return Ok(conn);
+    }
     // Several threads open the cache at startup. On a new cache file the
     // switch to WAL needs the database to itself and fails at once with
     // "database is locked" (the busy timeout doesn't apply) while another
     // thread is setting up, which disabled the cache for a first session.
-    // One at a time, it's a no-op for all but the first.
-    static SETUP: Mutex<()> = Mutex::new(());
+    // Once set up, later opens skip the write transaction altogether.
     let _setup = SETUP.lock().unwrap_or_else(|e| e.into_inner());
-    let path = path();
+    if READY.load(Ordering::Acquire) {
+        let conn = Connection::open(&path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        return Ok(conn);
+    }
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -103,6 +117,7 @@ pub fn open() -> rusqlite::Result<Connection> {
     }
     tx.execute_batch(LISTING_SCHEMA)?;
     tx.commit()?;
+    READY.store(true, Ordering::Release);
     Ok(conn)
 }
 
@@ -215,41 +230,54 @@ pub fn folder(
 
     let mut stmt = conn.prepare_cached(
         "SELECT path, mtime, size, width, height, taken, format, failed FROM meta
-         WHERE path >= ?1 AND path < ?2",
+         WHERE path >= ?1 AND path < ?2
+         ORDER BY path",
     )?;
-    let rows = stmt.query_map(params![low, high], |row| {
-        let path: Vec<u8> = row.get(0)?;
-        let width: Option<u32> = row.get(3)?;
-        let height: Option<u32> = row.get(4)?;
-        let format: Option<String> = row.get(6)?;
-        let meta = match (width, height, format) {
-            (Some(width), Some(height), Some(format)) => Some(Meta {
-                width,
-                height,
-                taken: row.get(5)?,
-                format: media::format_label(&format),
-            }),
-            _ => None,
-        };
-        let failed = row.get::<_, u32>(7)? == DECODER_VERSION;
-        Ok((
-            path,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-            Known { meta, failed },
-        ))
-    })?;
-
+    // Walk direct children using the PRIMARY KEY B-tree; whenever a descendant
+    // inside `dir/<sub>/` appears, jump the cursor past `dir/<sub>0` so entire
+    // cached subtrees are skipped in a single index seek.
+    let mut cursor = low.clone();
     let mut out = HashMap::new();
-    for row in rows {
-        let (path, mtime, size, known) = row?;
-        if path[low.len()..].contains(&b'/') {
-            continue;
+    loop {
+        let mut next_cursor: Option<Vec<u8>> = None;
+        {
+            let mut rows = stmt.query(params![&cursor, &high])?;
+            while let Some(row) = rows.next()? {
+                let path = row.get_ref(0)?.as_bytes()?;
+                if let Some(slash) = path[low.len()..].iter().position(|&b| b == b'/') {
+                    let mut skip = Vec::with_capacity(low.len() + slash + 1);
+                    skip.extend_from_slice(&path[..low.len() + slash]);
+                    skip.push(b'0');
+                    next_cursor = Some(skip);
+                    break;
+                }
+                let width: Option<u32> = row.get(3)?;
+                let height: Option<u32> = row.get(4)?;
+                let format = row.get_ref(6)?.as_str_or_null()?;
+                let meta = match (width, height, format) {
+                    (Some(width), Some(height), Some(format)) => Some(Meta {
+                        width,
+                        height,
+                        taken: row.get(5)?,
+                        format: media::format_label(format),
+                    }),
+                    _ => None,
+                };
+                let failed = row.get::<_, u32>(7)? == DECODER_VERSION;
+                out.insert(
+                    PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())),
+                    (
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)? as u64,
+                        Known { meta, failed },
+                    ),
+                );
+            }
         }
-        out.insert(
-            PathBuf::from(std::ffi::OsString::from_vec(path)),
-            (mtime, size as u64, known),
-        );
+        match next_cursor {
+            Some(next) if next < high => cursor = next,
+            _ => break,
+        }
     }
     Ok(out)
 }
@@ -410,4 +438,56 @@ fn store(conn: &mut Connection, batch: Vec<Write>) -> rusqlite::Result<()> {
         }
     }
     tx.commit()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_returns_direct_children_and_skips_subtrees() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let insert = |path: &str| {
+            conn.execute(
+                "INSERT INTO meta (path, mtime, size, width, height, taken, format, failed)
+                 VALUES (?1, 100, 200, 640, 480, NULL, 'JPEG', 0)",
+                params![path.as_bytes()],
+            )
+            .unwrap();
+        };
+        for path in [
+            "/a.jpg",
+            "/home/user/sub",
+            "/home/user/sub-1.jpg",
+            "/home/user/sub.jpg",
+            "/home/user/sub/deep/a.jpg",
+            "/home/user/sub/b.jpg",
+            "/home/user/sub0.jpg",
+            "/home/user/sub_2.jpg",
+            "/media/drive/photo.jpg",
+            "/z.jpg",
+        ] {
+            insert(path);
+        }
+
+        let user = folder(&conn, Path::new("/home/user")).unwrap();
+        let mut user_paths: Vec<&str> = user.keys().map(|p| p.to_str().unwrap()).collect();
+        user_paths.sort_unstable();
+        assert_eq!(
+            user_paths,
+            [
+                "/home/user/sub",
+                "/home/user/sub-1.jpg",
+                "/home/user/sub.jpg",
+                "/home/user/sub0.jpg",
+                "/home/user/sub_2.jpg",
+            ]
+        );
+
+        let root = folder(&conn, Path::new("/")).unwrap();
+        let mut root_paths: Vec<&str> = root.keys().map(|p| p.to_str().unwrap()).collect();
+        root_paths.sort_unstable();
+        assert_eq!(root_paths, ["/a.jpg", "/z.jpg"]);
+    }
 }

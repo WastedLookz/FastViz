@@ -851,22 +851,30 @@ impl Viewer {
             .build();
         dialog.add_responses(&[("cancel", "Cancel"), ("crop", "Crop")]);
         dialog.set_response_appearance("crop", adw::ResponseAppearance::Destructive);
+        let path = item.entry().path.clone();
         let me = self.me.clone();
         dialog.connect_response(None, move |_, response| {
             let Some(viewer) = me.upgrade() else {
                 return;
             };
             viewer.widget.grab_focus();
-            if response != "crop"
-                || viewer.cropping.get() != Cropping::On
-                || viewer.current.borrow().as_ref() != Some(&item)
-            {
+            // Match by path rather than FileItem identity: an in-flight
+            // rotation may replace `viewer.current` while the dialog is open.
+            let current = viewer
+                .current
+                .borrow()
+                .clone()
+                .filter(|c| c.entry().path == path);
+            let Some(current) = current else {
+                return;
+            };
+            if response != "crop" || viewer.cropping.get() != Cropping::On {
                 return;
             }
             viewer.cropping.set(Cropping::Saving);
             viewer.tools.crop_view.set_frozen(true);
             viewer.update_crop_bar();
-            viewer.queue_edit(item.clone(), Edit::Crop(rect));
+            viewer.queue_edit(current, Edit::Crop(rect));
         });
         dialog.present(Some(&self.widget));
     }

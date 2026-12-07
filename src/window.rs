@@ -72,6 +72,9 @@ pub struct Window {
     /// The running subfolder search (debounce, then walk), and whether it is still going.
     sub_task: RefCell<Option<glib::JoinHandle<()>>>,
     sub_running: Cell<bool>,
+    /// True while adding/removing subfolder-search rows in `store`, so they
+    /// don't mark the open folder's saved listing dirty.
+    sub_updating: Cell<bool>,
     startup_folder: Rc<RefCell<Startup>>,
     current: RefCell<Option<PathBuf>>,
     scan_task: RefCell<Option<glib::JoinHandle<()>>>,
@@ -344,6 +347,7 @@ impl Window {
             search_subfolders: Cell::new(settings.search_subfolders),
             sub_task: RefCell::default(),
             sub_running: Cell::new(false),
+            sub_updating: Cell::new(false),
             startup_folder: Rc::new(RefCell::new(Startup {
                 folder: settings.start_folder.as_ref().map(PathBuf::from),
                 open_last: settings.open_last_folder,
@@ -783,7 +787,11 @@ impl Window {
         self.store.connect_items_changed(glib::clone!(
             #[weak(rename_to = this)]
             self,
-            move |_, _, _, _| this.listing_dirty.set(true)
+            move |_, _, _, _| {
+                if !this.sub_updating.get() {
+                    this.listing_dirty.set(true);
+                }
+            }
         ));
 
         self.tree.connect_selected(glib::clone!(
@@ -1270,30 +1278,7 @@ impl Window {
             .collect();
 
         self.keeping_top(|| {
-            // In runs, back to front: a whole folder deleted elsewhere is one change.
-            let mut run_end = None;
-            for index in (0..=self.store.n_items()).rev() {
-                let removing = index > 0
-                    && self
-                        .store
-                        .item(index - 1)
-                        .and_downcast::<FileItem>()
-                        .is_some_and(|item| {
-                            let gone = remove.contains(&item.entry().path);
-                            if gone {
-                                self.tally([item.entry()], true);
-                            }
-                            gone
-                        });
-                match (removing, run_end) {
-                    (true, None) => run_end = Some(index),
-                    (false, Some(end)) => {
-                        self.store.splice(index, end - index, &[] as &[FileItem]);
-                        run_end = None;
-                    }
-                    _ => {}
-                }
-            }
+            self.remove_where(|item| remove.contains(&item.entry().path), true);
             self.tally(&added, false);
             let items: Vec<FileItem> = added.into_iter().map(FileItem::new).collect();
             self.thumbnailer.register(&items);
@@ -1320,6 +1305,34 @@ impl Window {
         self.tree.update_folders(&new_folders, &gone_folders);
         self.update_count_status();
         self.update_empty();
+    }
+
+    /// Removes store items matching `pred` in contiguous runs, back to front,
+    /// so FilterListModel/SortListModel process a batch removal in one splice per run.
+    pub(super) fn remove_where(&self, pred: impl Fn(&FileItem) -> bool, tally: bool) {
+        let mut run_end = None;
+        for index in (0..=self.store.n_items()).rev() {
+            let removing = index > 0
+                && self
+                    .store
+                    .item(index - 1)
+                    .and_downcast::<FileItem>()
+                    .is_some_and(|item| {
+                        let matched = pred(&item);
+                        if matched && tally {
+                            self.tally([item.entry()], true);
+                        }
+                        matched
+                    });
+            match (removing, run_end) {
+                (true, None) => run_end = Some(index),
+                (false, Some(end)) => {
+                    self.store.splice(index, end - index, &[] as &[FileItem]);
+                    run_end = None;
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Saves the open folder's listing for its next visit if it changed;
@@ -1421,13 +1434,12 @@ impl Window {
         self.stop_sub_search();
         // Everything in the store from outside the open folder is a result.
         let folder = self.current.borrow().clone();
-        for index in (0..self.store.n_items()).rev() {
-            if let Some(item) = self.store.item(index).and_downcast::<FileItem>()
-                && item.entry().path.parent() != folder.as_deref()
-            {
-                self.store.remove(index);
-            }
-        }
+        self.sub_updating.set(true);
+        self.remove_where(
+            |item| item.entry().path.parent() != folder.as_deref(),
+            false,
+        );
+        self.sub_updating.set(false);
         let needle = self.search.borrow().clone();
         let Some(folder) = folder.filter(|_| self.search_subfolders.get() && !needle.is_empty())
         else {
@@ -1454,7 +1466,9 @@ impl Window {
                         if this.sort.get().0.needs_meta() {
                             this.thumbnailer.want_metadata(&items);
                         }
+                        this.sub_updating.set(true);
                         this.keeping_top(|| this.store.extend_from_slice(&items));
+                        this.sub_updating.set(false);
                     }
                     ScanMsg::Done(_) => {
                         this.sub_running.set(false);

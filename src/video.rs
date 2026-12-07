@@ -124,11 +124,18 @@ fn meta(info: &Info, format: &'static str) -> Meta {
 
 /// Size, rotation and date without decoding anything.
 pub fn probe(path: &Path, format: &'static str) -> Option<Meta> {
+    probe_with_duration(path, format).map(|(meta, _)| meta)
+}
+
+/// Size, rotation, date and duration in seconds in one container open.
+pub fn probe_with_duration(path: &Path, format: &'static str) -> Option<(Meta, Option<f64>)> {
     init();
     let input = ffmpeg::format::input(path).ok()?;
     let stream = input.streams().best(ffmpeg::media::Type::Video)?;
     let info = info(&input, &stream)?;
-    Some(meta(&info, format))
+    let seconds = (info.duration_us > 0)
+        .then(|| info.duration_us as f64 / f64::from(ffmpeg::ffi::AV_TIME_BASE));
+    Some((meta(&info, format), seconds))
 }
 
 /// The clip's length in seconds, from its container.
@@ -220,7 +227,7 @@ fn grab(path: &Path, tier: u32, format: &'static str, skip_in: bool) -> Result<T
         _ => DynamicImage::ImageRgb8(image),
     };
     Ok(Thumbnail {
-        pixels: Pixels::Rgb(image.to_rgb8()),
+        pixels: Pixels::Rgb(image.into_rgb8()),
         meta: meta(&info, format),
         native: false,
     })

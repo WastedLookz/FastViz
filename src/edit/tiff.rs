@@ -88,6 +88,8 @@ impl Tiff {
     /// next directory is.
     fn entries(self, data: &[u8], offset: usize) -> Option<(Vec<Field>, usize)> {
         let count = self.u16(data, offset)? as usize;
+        let next = offset.checked_add(2)?.checked_add(count * 12)?;
+        data.get(next..next.checked_add(4)?)?;
         let mut fields = Vec::with_capacity(count);
         for i in 0..count {
             let at = offset + 2 + i * 12;
@@ -98,8 +100,6 @@ impl Tiff {
                 count: self.u32(data, at + 4)?,
             });
         }
-        let next = offset + 2 + count * 12;
-        data.get(next..next + 4)?;
         Some((fields, next))
     }
 
@@ -196,11 +196,17 @@ pub fn drop_thumbnail(data: &mut [u8]) -> Option<()> {
 pub fn set_pixel_size(data: &mut [u8], width: u32, height: u32) -> Option<()> {
     let tiff = Tiff::new(data)?;
     let pointer = tiff.find(data, tiff.ifd0(data)?, EXIF_IFD)?;
+    if pointer.count != 1 || !matches!(pointer.kind, LONG | 13) {
+        return None;
+    }
     let exif = tiff.u32(data, pointer.value_at())? as usize;
     for (tag, value) in [(PIXEL_X, width), (PIXEL_Y, height)] {
         let Some(field) = tiff.find(data, exif, tag) else {
             continue;
         };
+        if field.count != 1 {
+            continue;
+        }
         match field.kind {
             SHORT => {
                 if let Ok(value) = u16::try_from(value) {

@@ -66,14 +66,14 @@ pub fn apply(path: &Path, edit: Edit) -> Result<Entry, String> {
     if let Ok(accessed) = before.accessed() {
         times = times.set_accessed(accessed);
     }
-    let mut head = [0u8; 16];
-    let read = {
+    let mut head = Vec::with_capacity(64);
+    {
         use std::io::Read;
         File::open(path)
-            .and_then(|mut f| f.read(&mut head))
-            .map_err(|e| e.to_string())?
-    };
-    let format = crate::decode::sniff(&head[..read]);
+            .and_then(|f| f.take(64).read_to_end(&mut head))
+            .map_err(|e| e.to_string())?;
+    }
+    let format = crate::decode::sniff(&head);
     let replacement = match (format, edit) {
         (Some("JPEG"), Edit::Rotate(turns)) => jpeg::rotate(path, turns)?,
         (Some("JPEG"), Edit::Crop(rect)) => Some(jpeg::crop(&read_all(path)?, rect)?),
@@ -125,8 +125,9 @@ fn replace(
         file.write_all(data)?;
         file.sync_all()?;
         // Best effort: FAT drives refuse permissions, some refuse dates.
-        let _ = file.set_permissions(before.permissions());
+        // Set times before permissions in case the original is read-only.
         let _ = file.set_times(times);
+        let _ = file.set_permissions(before.permissions());
         fs::rename(&temp, &path)
     })();
     if let Err(e) = written {
@@ -140,6 +141,15 @@ fn replace(
 /// was cached under may not have changed) and the desktop's, which Files
 /// and other apps share.
 fn forget_thumbnails(path: &Path) {
+    forget_one(path);
+    if let Ok(real) = fs::canonicalize(path)
+        && real != path
+    {
+        forget_one(&real);
+    }
+}
+
+fn forget_one(path: &Path) {
     if let Err(e) = crate::cache::forget(path) {
         eprintln!("Couldn't drop cached thumbnails of {}: {e}", path.display());
     }

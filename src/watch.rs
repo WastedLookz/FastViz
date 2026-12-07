@@ -83,49 +83,51 @@ impl State {
         event: gio::FileMonitorEvent,
     ) {
         use gio::FileMonitorEvent as E;
-        match event {
+        let noted = match event {
             // Being written: wait for it to be done.
             E::Created | E::Changed => self.note(file, false),
             E::ChangesDoneHint | E::AttributeChanged | E::Deleted | E::MovedIn | E::MovedOut => {
-                self.note(file, true);
+                self.note(file, true)
             }
             // Within the folder: the old name is gone, the new one complete.
             E::Renamed => {
-                self.note(file, true);
-                if let Some(other) = other {
-                    self.note(other, true);
-                }
+                let a = self.note(file, true);
+                let b = other.is_some_and(|other| self.note(other, true));
+                a || b
             }
             _ => return,
+        };
+        if noted {
+            self.schedule();
         }
-        self.schedule();
     }
 
-    fn note(&self, file: &gio::File, settled: bool) {
+    fn note(&self, file: &gio::File, settled: bool) -> bool {
         let Some(path) = file.path() else {
-            return;
+            return false;
         };
         // Only the folder's own entries (not the folder itself).
         if path.parent() != Some(self.dir.as_path()) {
-            return;
+            return false;
         }
         let now = Instant::now();
         if settled && self.first.get().is_none() {
             self.first.set(Some(now));
         }
-        let mut pending = self.pending.borrow_mut();
-        let entry = pending.entry(path).or_insert((settled, now));
         // A "changed" after "done" means it is being written again.
-        *entry = (settled, now);
+        self.pending.borrow_mut().insert(path, (settled, now));
+        true
     }
 
     /// Hands over the settled paths once events pause (or after `MAX_WAIT`).
     fn schedule(self: &Rc<Self>) {
-        let delay = match self.first.get() {
-            Some(first) => QUIET.min(MAX_WAIT.saturating_sub(first.elapsed())),
-            None => RECHECK,
-        };
-        self.arm(delay);
+        match self.first.get() {
+            Some(first) => self.arm(QUIET.min(MAX_WAIT.saturating_sub(first.elapsed()))),
+            // Keep an already-running recheck timer so continuous writes to
+            // one file don't starve STALE expiry for other pending paths.
+            None if self.timer.borrow().is_none() => self.arm(RECHECK),
+            None => {}
+        }
     }
 
     fn arm(self: &Rc<Self>, delay: Duration) {

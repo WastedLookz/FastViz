@@ -72,6 +72,10 @@ pub struct Viewer {
     playback: Rc<Playback>,
     pool: Pool,
     model: RefCell<Option<gtk::SelectionModel>>,
+    /// Watcher invalidating `media_positions` when the grid model changes.
+    model_signal: RefCell<Option<(gtk::SelectionModel, glib::SignalHandlerId)>>,
+    /// Sorted model positions of media items, cached for the `I` overlay.
+    media_positions: RefCell<Option<Vec<u32>>>,
     current: RefCell<Option<FileItem>>,
     position: Cell<u32>,
     /// Screen size in device pixels, which previews are decoded for.
@@ -186,6 +190,8 @@ impl Viewer {
             playback,
             pool: Pool::new(2),
             model: RefCell::default(),
+            model_signal: RefCell::default(),
+            media_positions: RefCell::default(),
             current: RefCell::default(),
             position: Cell::new(0),
             screen: Cell::new((1920, 1080)),
@@ -309,9 +315,26 @@ impl Viewer {
         }
     }
 
+    fn set_model(&self, model: Option<&gtk::SelectionModel>) {
+        if let Some((old, id)) = self.model_signal.take() {
+            old.disconnect(id);
+        }
+        self.media_positions.replace(None);
+        if let Some(model) = model {
+            let me = self.me.clone();
+            let id = model.connect_items_changed(move |_, _, _, _| {
+                if let Some(viewer) = me.upgrade() {
+                    viewer.media_positions.replace(None);
+                }
+            });
+            self.model_signal.replace(Some((model.clone(), id)));
+        }
+        self.model.replace(model.cloned());
+    }
+
     /// Opens the item at `position` of `model`; `screen` is in device pixels.
     pub fn open(&self, model: &gtk::SelectionModel, position: u32, screen: (u32, u32)) {
-        self.model.replace(Some(model.clone()));
+        self.set_model(Some(model));
         self.screen.set(screen);
         if let Some(item) = model.item(position).and_downcast::<FileItem>() {
             self.show(item, position);
@@ -343,6 +366,7 @@ impl Viewer {
             self.details.set_visible(false);
         }
         let item = self.current.take();
+        self.set_model(None);
         self.cache.borrow_mut().clear();
         self.pool.request(Vec::new());
         self.canvas.set_image(None, 0, 0);
@@ -802,20 +826,22 @@ impl Viewer {
         let (Some(model), Some(position)) = (self.model.borrow().clone(), self.locate()) else {
             return (0, 0);
         };
-        let mut index = 0;
-        let mut total = 0;
-        for p in 0..model.n_items() {
-            let media = model
-                .item(p)
-                .and_downcast::<FileItem>()
-                .is_some_and(|item| item.entry().kind.is_media());
-            if media {
-                total += 1;
-                if p <= position {
-                    index = total;
-                }
-            }
-        }
+        let mut cache = self.media_positions.borrow_mut();
+        let positions = cache.get_or_insert_with(|| {
+            (0..model.n_items())
+                .filter(|&p| {
+                    model
+                        .item(p)
+                        .and_downcast::<FileItem>()
+                        .is_some_and(|item| item.entry().kind.is_media())
+                })
+                .collect()
+        });
+        let total = positions.len() as u32;
+        let index = match positions.binary_search(&position) {
+            Ok(i) => i as u32 + 1,
+            Err(i) => i as u32,
+        };
         (index, total)
     }
 

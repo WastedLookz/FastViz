@@ -1061,8 +1061,10 @@ fn has_subfolder(dir: &Path, show_hidden: bool) -> bool {
         return false;
     };
     entries.flatten().any(|dirent| {
-        dirent.file_type().is_ok_and(|t| t.is_dir())
-            && (show_hidden || !is_hidden(&dirent.file_name().to_string_lossy()))
+        let is_dir = dirent.file_type().is_ok_and(|t| {
+            t.is_dir() || (t.is_symlink() && fs::metadata(dirent.path()).is_ok_and(|m| m.is_dir()))
+        });
+        is_dir && (show_hidden || !is_hidden(&dirent.file_name().to_string_lossy()))
     })
 }
 

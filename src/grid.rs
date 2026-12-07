@@ -207,8 +207,17 @@ impl Grid {
                     return;
                 }
                 // This fires during allocation; changing columns then would re-enter layout.
-                let (size, padding, columns) = (current.get(), padding.get(), columns.clone());
-                glib::idle_add_local_once(move || columns.fit(&view, full, size, padding));
+                // Read current values inside the idle callback so a size/padding change
+                // queued before idle isn't overwritten by stale numbers.
+                let (width, current, padding, columns) = (
+                    width.clone(),
+                    current.clone(),
+                    padding.clone(),
+                    columns.clone(),
+                );
+                glib::idle_add_local_once(move || {
+                    columns.fit(&view, width.get(), current.get(), padding.get());
+                });
             }
         ));
 

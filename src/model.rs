@@ -231,10 +231,12 @@ mod imp {
     impl FileItem {
         pub fn set_thumbnail(&self, texture: Option<gdk::Texture>, tier: u32, native: bool) {
             self.texture_tier.set(tier);
-            self.native.set(native);
+            let native_changed = self.native.replace(native) != native;
             self.texture.replace(texture);
             let obj = self.obj();
-            obj.notify_native();
+            if native_changed {
+                obj.notify_native();
+            }
             obj.notify_texture();
         }
     }

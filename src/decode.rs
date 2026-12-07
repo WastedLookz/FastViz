@@ -51,16 +51,13 @@ impl Pixels {
     /// Keeps an alpha channel only if some pixel actually uses it.
     fn from_image(image: DynamicImage) -> Self {
         if image.color().has_alpha() {
-            let rgba = image.to_rgba8();
+            let rgba = image.into_rgba8();
             if rgba.pixels().any(|p| p[3] != u8::MAX) {
                 return Self::Rgba(rgba);
             }
-            return Self::Rgb(DynamicImage::ImageRgba8(rgba).to_rgb8());
+            return Self::Rgb(DynamicImage::ImageRgba8(rgba).into_rgb8());
         }
-        match image {
-            DynamicImage::ImageRgb8(rgb) => Self::Rgb(rgb),
-            other => Self::Rgb(other.to_rgb8()),
-        }
+        Self::Rgb(image.into_rgb8())
     }
 }
 
@@ -220,7 +217,6 @@ pub fn thumbnail(data: &[u8], tier: u32, codec: &mut Codec) -> Result<Thumbnail,
 /// Metadata only, from the file's first bytes (falls back to the whole file for HEIF).
 pub fn metadata(data: &[u8]) -> Option<Meta> {
     let format = sniff(data)?;
-    let exif = read_exif(data);
     if let Some(raw) = raw_info(data) {
         return Some(raw.meta);
     }
@@ -228,12 +224,21 @@ pub fn metadata(data: &[u8]) -> Option<Meta> {
         // A RAW file whose details need the whole file (not just its start).
         return None;
     }
+    if matches!(format, "HEIF" | "AVIF") {
+        // HEIF/AVIF rotation lives in the container (`irot`); libheif reads
+        // the rotated size and EXIF from headers without decoding pixels.
+        let context = HeifContext::read_from_bytes(data).ok()?;
+        let handle = context.primary_image_handle().ok()?;
+        return Some(Meta {
+            width: handle.width(),
+            height: handle.height(),
+            taken: heif_exif(&handle).as_ref().and_then(taken),
+            format,
+        });
+    }
+    let exif = read_exif(data);
     let size = imagesize::blob_size(data).ok()?;
-    let orientation = match format {
-        // HEIF rotation lives in the container and imagesize reports raw dimensions.
-        "HEIF" | "AVIF" => 1,
-        _ => exif.as_ref().map_or(1, orientation),
-    };
+    let orientation = exif.as_ref().map_or(1, orientation);
     let (width, height) = oriented(size.width as u32, size.height as u32, orientation);
     Some(Meta {
         width,

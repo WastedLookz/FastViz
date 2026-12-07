@@ -13,7 +13,7 @@
 //! takes longer, and then comes in a few large batches.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -126,15 +126,20 @@ fn run(
         .and_then(|conn| cache::folder(conn, dir).ok())
         .unwrap_or_default();
     // Before the folder is opened: shown even while a sleeping drive spins up.
-    let listed = conn
+    let mut listed = conn
         .as_ref()
         .and_then(|conn| cache::listing(conn, dir, show_hidden))
         .and_then(|data| decode_listing(dir, &data))
         .map(|mut entries| {
             attach_known(&mut entries, &known);
-            let signatures: HashMap<PathBuf, _> = entries
+            let signatures: HashMap<OsString, (bool, i64, u64)> = entries
                 .iter()
-                .map(|e| (e.path.clone(), e.signature()))
+                .filter_map(|e| {
+                    Some((
+                        e.path.file_name()?.to_os_string(),
+                        (e.kind == Kind::Folder, e.mtime, e.size),
+                    ))
+                })
                 .collect();
             crate::trace!(
                 "scan: {} items listed from the cache after {:.1} ms",
@@ -172,6 +177,18 @@ fn run(
             dirent.metadata()
         };
         let Ok(metadata) = metadata else { continue };
+        let is_dir = metadata.is_dir();
+        if !is_dir && !metadata.is_file() {
+            continue;
+        }
+        // Warm folder: skip building `Entry` (lowercasing, MIME guess, sniffing)
+        // for items whose kind, mtime and size still match the cached listing.
+        if let Some(map) = listed.as_mut() {
+            let size = if is_dir { 0 } else { metadata.len() };
+            if map.remove(&file_name) == Some((is_dir, metadata.mtime(), size)) {
+                continue;
+            }
+        }
         let path = dirent.path();
         let Some(entry) = make_entry(path, name.into_owned(), &metadata) else {
             continue;
@@ -199,12 +216,9 @@ fn run(
     }
     attach_known(&mut batch, &known);
     match listed {
-        Some(mut listed) => {
-            let found: Vec<Entry> = batch
-                .into_iter()
-                .filter(|e| listed.remove(&e.path) != Some(e.signature()))
-                .collect();
-            let gone: Vec<PathBuf> = listed.into_keys().collect();
+        Some(listed) => {
+            let found = batch;
+            let gone: Vec<PathBuf> = listed.into_keys().map(|name| dir.join(name)).collect();
             crate::trace!(
                 "scan: {} new or changed, {} gone since the listing",
                 found.len(),
@@ -238,8 +252,10 @@ fn attach_known(entries: &mut [Entry], known: &HashMap<PathBuf, (i64, u64, cache
 /// A folder's entries in the form `cache::listing` keeps: per entry its
 /// kind, date, size, name and format.
 pub fn encode_listing<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Vec<u8> {
-    let mut data = vec![LISTING_VERSION];
-    for entry in entries {
+    let iter = entries.into_iter();
+    let mut data = Vec::with_capacity(iter.size_hint().0.saturating_mul(36) + 1);
+    data.push(LISTING_VERSION);
+    for entry in iter {
         let Some(name) = entry.path.file_name() else {
             continue;
         };
@@ -274,7 +290,7 @@ pub fn decode_listing(dir: &Path, data: &[u8]) -> Option<Vec<Entry>> {
         rest = tail;
         Some(head)
     };
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(data.len() / 24);
     while let Some(&[kind]) = take(1) {
         let kind = *Kind::ALL.get(usize::from(kind))?;
         let mtime = i64::from_le_bytes(take(8)?.try_into().ok()?);
@@ -328,7 +344,8 @@ pub fn search(dir: PathBuf, needle: String, show_hidden: bool) -> Scan {
                     if flag.load(Ordering::Relaxed) {
                         return;
                     }
-                    let name = dirent.file_name().to_string_lossy().into_owned();
+                    let file_name = dirent.file_name();
+                    let name = file_name.to_string_lossy();
                     if !show_hidden && is_hidden(&name) {
                         continue;
                     }
@@ -336,17 +353,24 @@ pub fn search(dir: PathBuf, needle: String, show_hidden: bool) -> Scan {
                         continue;
                     };
                     let is_dir = file_type.is_dir();
-                    let wanted = folder != dir && name.to_lowercase().contains(&needle);
+                    let wanted = folder != dir && contains_lowercased(&name, &needle);
                     if !is_dir && !wanted {
                         continue;
                     }
-                    let Ok(metadata) = dirent.metadata() else {
+                    let metadata = if !is_dir && file_type.is_symlink() {
+                        fs::metadata(dirent.path())
+                    } else {
+                        dirent.metadata()
+                    };
+                    let Ok(metadata) = metadata else {
                         continue;
                     };
                     if is_dir && Some(metadata.dev()) == device {
                         pending.push(dirent.path());
                     }
-                    if wanted && let Some(entry) = make_entry(dirent.path(), name, &metadata) {
+                    if wanted
+                        && let Some(entry) = make_entry(dirent.path(), name.into_owned(), &metadata)
+                    {
                         batch.push(entry);
                     }
                 }
@@ -367,6 +391,16 @@ pub fn search(dir: PathBuf, needle: String, show_hidden: bool) -> Scan {
         })
         .expect("failed to spawn search thread");
     Scan { rx, cancel }
+}
+
+/// Case-insensitive substring check where `needle` is already lowercased;
+/// avoids allocating for the common ASCII case.
+fn contains_lowercased(haystack: &str, needle: &str) -> bool {
+    if haystack.is_ascii() && needle.is_ascii() {
+        let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+        return n.is_empty() || h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    haystack.to_lowercase().contains(needle)
 }
 
 /// The entry for one path, e.g. a file just pasted or renamed.

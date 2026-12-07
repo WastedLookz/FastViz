@@ -36,7 +36,9 @@ fn atoms(data: &[u8], range: std::ops::Range<usize>) -> Vec<Atom> {
             },
             size => (8, size),
         };
-        let end = at as u64 + size;
+        let Some(end) = (at as u64).checked_add(size) else {
+            break;
+        };
         if size < header || end > range.end as u64 {
             break;
         }
@@ -89,13 +91,16 @@ fn find_moov(file: &File, length: u64) -> Result<Atom, String> {
         if size < header_len {
             break;
         }
+        let Some(end) = at.checked_add(size) else {
+            break;
+        };
         if &kind == b"moov" {
             return Ok(Atom {
                 kind,
-                body: at + header_len..(at + size).min(length),
+                body: at + header_len..end.min(length),
             });
         }
-        at += size;
+        at = end;
     }
     Err("the file has no movie header (moov)".to_owned())
 }
@@ -178,7 +183,12 @@ fn patches(moov: &[u8], turns: u8) -> Result<Vec<(usize, Vec<u8>)>, String> {
         // After version/flags: creation and modification times, track id,
         // reserved, duration (32 or 64-bit), 8 reserved, layer, group,
         // volume, reserved; then the matrix, width and height.
-        let matrix_at = body.start + if version == 1 { 52 } else { 40 };
+        let matrix_offset = match version {
+            0 => 40,
+            1 => 52,
+            _ => return Err("unsupported track header version".to_owned()),
+        };
+        let matrix_at = body.start + matrix_offset;
         if matrix_at + 44 > body.end {
             return Err("bad track header".to_owned());
         }
@@ -259,5 +269,31 @@ mod tests {
         std::fs::write(&path, b"RIFF....AVI LIST").unwrap();
         assert!(rotate(&path, 1).is_err());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn rejects_overflowing_box_sizes_and_unknown_tkhd_versions() {
+        // 64-bit largesize = u64::MAX after an initial atom must not wrap/loop.
+        let mut corrupt = atom(b"ftyp", b"isom\0\0\0\0");
+        corrupt.extend_from_slice(&1u32.to_be_bytes());
+        corrupt.extend_from_slice(b"free");
+        corrupt.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert_eq!(atoms(&corrupt, 0..corrupt.len()).len(), 1);
+
+        let path =
+            std::env::temp_dir().join(format!("fastviz-mp4-corrupt-{}.mp4", std::process::id()));
+        std::fs::write(&path, &corrupt).unwrap();
+        assert!(rotate(&path, 1).is_err());
+        std::fs::remove_file(&path).unwrap();
+
+        // tkhd version 2 is unsupported.
+        let mut tkhd = vec![0u8; 84];
+        tkhd[0] = 2;
+        let mut hdlr = vec![0u8; 8];
+        hdlr.extend_from_slice(b"vide");
+        hdlr.extend_from_slice(&[0; 12]);
+        let mdia = atom(b"mdia", &atom(b"hdlr", &hdlr));
+        let trak = atom(b"trak", &[atom(b"tkhd", &tkhd), mdia].concat());
+        assert!(patches(&trak, 1).is_err());
     }
 }

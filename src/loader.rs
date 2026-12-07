@@ -87,6 +87,8 @@ struct Queue {
     next_serial: u64,
     /// Header-only reads for sorting, done when nothing else is wanted.
     meta: VecDeque<Pending>,
+    /// Item ids currently queued in `meta`, so sort changes don't duplicate reads.
+    meta_queued: HashSet<u64>,
     /// The folder's items to make sure are cached, nearest to the view first.
     background: VecDeque<Pending>,
     background_tier: u32,
@@ -369,7 +371,10 @@ fn source_reader(
                 if !queue.source_paused && queue.source_busy < queue.source_slots.max(1) {
                     let work = match queue.take(Stage::Source) {
                         Some(job) => Some(SourceJob::Thumb(job)),
-                        None => queue.meta.pop_front().map(SourceJob::Meta),
+                        None => queue.meta.pop_front().map(|pending| {
+                            queue.meta_queued.remove(&pending.0);
+                            SourceJob::Meta(pending)
+                        }),
                     };
                     if let Some(work) = work {
                         queue.source_busy += 1;
@@ -470,13 +475,23 @@ fn source_reader(
 }
 
 fn read_meta(key: &Key) -> Option<Meta> {
-    let mut data = Vec::with_capacity(PREFIX_LEN);
-    File::open(&key.path)
-        .ok()?
+    let mut file = File::open(&key.path).ok()?;
+    let mut data = Vec::with_capacity(PREFIX_LEN.min(key.size as usize));
+    (&mut file)
         .take(PREFIX_LEN as u64)
         .read_to_end(&mut data)
         .ok()?;
-    catch_unwind(|| decode::metadata(&data)).ok().flatten()
+    if let Some(meta) = catch_unwind(|| decode::metadata(&data)).ok().flatten() {
+        return Some(meta);
+    }
+    // HEIF/AVIF need the whole container for libheif to parse headers.
+    if data.len() == PREFIX_LEN
+        && matches!(decode::sniff(&data), Some("HEIF" | "AVIF"))
+        && file.read_to_end(&mut data).is_ok()
+    {
+        return catch_unwind(|| decode::metadata(&data)).ok().flatten();
+    }
+    None
 }
 
 fn decoder(
@@ -609,14 +624,14 @@ impl Lru {
     }
 
     /// Least recently used ids to drop to get back under budget, skipping `keep`.
-    fn evict(&mut self, keep: &HashSet<u64>) -> Vec<u64> {
+    fn evict(&mut self, keep: impl Fn(u64) -> bool) -> Vec<u64> {
         if self.total <= self.budget {
             return Vec::new();
         }
         let mut order: Vec<(u64, u64)> = self
             .entries
             .iter()
-            .filter(|(id, _)| !keep.contains(id))
+            .filter(|&(&id, _)| !keep(id))
             .map(|(&id, &(stamp, _))| (stamp, id))
             .collect();
         order.sort_unstable();
@@ -777,6 +792,7 @@ impl Thumbnailer {
             let mut queue = self.shared.lock();
             queue.wants.clear();
             queue.meta.clear();
+            queue.meta_queued.clear();
             queue.background.clear();
             queue.source_paused = true;
             queue.source_slots = match rotational {
@@ -850,7 +866,11 @@ impl Thumbnailer {
         let before = queue.meta.len();
         for item in items {
             let entry = item.entry();
-            if entry.kind.is_media() && item.meta().is_none() && !item.failed() {
+            if entry.kind.is_media()
+                && item.meta().is_none()
+                && !item.failed()
+                && queue.meta_queued.insert(item.id())
+            {
                 queue
                     .meta
                     .push_back((item.id(), item.key(), entry.kind, entry.format));
@@ -863,7 +883,9 @@ impl Thumbnailer {
 
     /// Drops pending header reads (the sort no longer needs them).
     pub fn cancel_metadata(&self) {
-        self.shared.lock().meta.clear();
+        let mut queue = self.shared.lock();
+        queue.meta.clear();
+        queue.meta_queued.clear();
     }
 
     /// Thumbnail size in logical pixels changed.
@@ -1212,10 +1234,16 @@ impl Thumbnailer {
     }
 
     fn track(&self, id: u64, bytes: usize) {
-        let mut lru = self.lru.borrow_mut();
-        lru.insert(id, bytes);
-        let keep: HashSet<u64> = self.bound.borrow().keys().copied().collect();
-        for evicted in lru.evict(&keep) {
+        let evicted = {
+            let mut lru = self.lru.borrow_mut();
+            lru.insert(id, bytes);
+            if lru.total <= lru.budget {
+                return;
+            }
+            let bound = self.bound.borrow();
+            lru.evict(|id| bound.contains_key(&id))
+        };
+        for evicted in evicted {
             if let Some(item) = self.item(evicted) {
                 item.set_thumbnail(None, 0, false);
             }

@@ -10,7 +10,9 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use gtk::gio;
 use gtk::prelude::*;
@@ -105,12 +107,16 @@ fn run(op: Op, tx: &async_channel::Sender<Report>) -> usize {
                 .into_owned(),
         });
     };
-    // Counts files copied, for progress in the status bar.
+    // Counts files copied, throttled so large folder copies don't flood the UI channel.
     let counter = || {
-        let mut files = 0;
+        let mut files = 0usize;
+        let mut last = Instant::now();
         move || {
             files += 1;
-            send(Report::Files(files));
+            if files == 1 || last.elapsed() >= Duration::from_millis(50) {
+                send(Report::Files(files));
+                last = Instant::now();
+            }
         }
     };
     let drives = mount_points();
@@ -191,7 +197,15 @@ fn run(op: Op, tx: &async_channel::Sender<Report>) -> usize {
         }
         Op::Rename(from, name) => {
             let to = from.with_file_name(&name);
-            let result = if fs::symlink_metadata(&to).is_ok() {
+            let result = if !valid_name(&name) {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid name “{name}”"),
+                ))
+            } else if same_inode(&from, &to) {
+                // Case-only rename on a case-insensitive filesystem (FAT/exFAT/NTFS).
+                fs::rename(&from, &to)
+            } else if fs::symlink_metadata(&to).is_ok() {
                 Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!("“{name}” already exists"),
@@ -213,15 +227,25 @@ fn run(op: Op, tx: &async_channel::Sender<Report>) -> usize {
             }
         }
         Op::NewFolder(dir, name) => {
-            // create_dir never replaces anything: if the name was taken
-            // since the check, it fails.
-            let path = unique_path(&dir, OsStr::new(&name));
-            match fs::create_dir(&path) {
-                Ok(()) => {
-                    succeeded += 1;
-                    added(&path);
+            if !valid_name(&name) {
+                send(failed(
+                    &dir.join(&name),
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid name “{name}”"),
+                    ),
+                ));
+            } else {
+                // create_dir never replaces anything: if the name was taken
+                // since the check, it fails.
+                let path = unique_path(&dir, OsStr::new(&name), true);
+                match fs::create_dir(&path) {
+                    Ok(()) => {
+                        succeeded += 1;
+                        added(&path);
+                    }
+                    Err(e) => send(failed(&path, e)),
                 }
-                Err(e) => send(failed(&path, e)),
             }
         }
         Op::Restore(paths) => {
@@ -281,23 +305,58 @@ fn unescape(field: &[u8]) -> PathBuf {
 /// another drive would copy the drive and then delete it, and the Trash or
 /// Delete would empty it.
 fn check_no_drive(path: &Path, drives: &[PathBuf]) -> io::Result<()> {
-    match drives.iter().find(|mount| mount.starts_with(path)) {
-        Some(mount) if mount == path => Err(io::Error::other("it's a mounted drive")),
+    // Resolve ancestor symlinks for real directories (a symlink itself can be
+    // moved or unlinked safely without touching its target).
+    let check = if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        fs::canonicalize(path)?
+    } else {
+        path.to_path_buf()
+    };
+    match drives.iter().find(|mount| mount.starts_with(&check)) {
+        Some(mount) if mount == &check => Err(io::Error::other("it's a mounted drive")),
         Some(_) => Err(io::Error::other("a drive is mounted inside it")),
         None => Ok(()),
     }
 }
 
-/// `dir/name`, or `dir/stem (2).ext` and so on if that is taken.
-fn unique_path(dir: &Path, name: &OsStr) -> PathBuf {
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
+}
+
+fn same_inode(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) else {
+        return false;
+    };
+    (ma.dev(), ma.ino()) == (mb.dev(), mb.ino())
+}
+
+/// Whether `dir` is `source` or sits inside it, resolving symlinks for real directories.
+fn is_inside(dir: &Path, source: &Path) -> bool {
+    if dir.starts_with(source) {
+        return true;
+    }
+    if fs::symlink_metadata(source).is_ok_and(|m| m.is_dir())
+        && let (Ok(canon_src), Ok(canon_dir)) = (fs::canonicalize(source), fs::canonicalize(dir))
+    {
+        return canon_dir.starts_with(&canon_src);
+    }
+    false
+}
+
+/// `dir/name`, or `dir/stem (2).ext` (or `dir/name (2)` for folders) if taken.
+fn unique_path(dir: &Path, name: &OsStr, is_dir: bool) -> PathBuf {
     let candidate = dir.join(name);
     if fs::symlink_metadata(&candidate).is_err() {
         return candidate;
     }
     let name = name.to_string_lossy();
-    let (stem, ext) = match name.rfind('.') {
-        Some(dot) if dot > 0 => name.split_at(dot),
-        _ => (name.as_ref(), ""),
+    let (stem, ext) = if is_dir {
+        (name.as_ref(), "")
+    } else {
+        match name.rfind('.') {
+            Some(dot) if dot > 0 => name.split_at(dot),
+            _ => (name.as_ref(), ""),
+        }
     };
     (2..)
         .map(|n| dir.join(format!("{stem} ({n}){ext}")))
@@ -306,13 +365,14 @@ fn unique_path(dir: &Path, name: &OsStr) -> PathBuf {
 }
 
 fn copy_into(source: &Path, dir: &Path, copied: &mut dyn FnMut()) -> io::Result<PathBuf> {
-    if dir.starts_with(source) {
+    if is_inside(dir, source) {
         return Err(io::Error::other("can't copy a folder into itself"));
     }
     let name = source
         .file_name()
         .ok_or_else(|| io::Error::other("no file name"))?;
-    let target = unique_path(dir, name);
+    let is_dir = fs::symlink_metadata(source).is_ok_and(|m| m.is_dir());
+    let target = unique_path(dir, name, is_dir);
     copy_tree(source, &target, copied)?;
     Ok(target)
 }
@@ -346,13 +406,14 @@ fn copy_tree(source: &Path, target: &Path, copied: &mut dyn FnMut()) -> io::Resu
 }
 
 fn move_into(source: &Path, dir: &Path, copied: &mut dyn FnMut()) -> io::Result<PathBuf> {
-    if dir.starts_with(source) {
+    if is_inside(dir, source) {
         return Err(io::Error::other("can't move a folder into itself"));
     }
     let name = source
         .file_name()
         .ok_or_else(|| io::Error::other("no file name"))?;
-    let target = unique_path(dir, name);
+    let is_dir = fs::symlink_metadata(source).is_ok_and(|m| m.is_dir());
+    let target = unique_path(dir, name, is_dir);
     match fs::rename(source, &target) {
         Ok(()) => Ok(target),
         // Another drive: copy, and remove the original only once that worked.
@@ -421,21 +482,29 @@ mod tests {
     fn unique_names_never_overwrite() {
         let dir = std::env::temp_dir().join(format!("fastviz-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        assert_eq!(unique_path(&dir, OsStr::new("a.jpg")), dir.join("a.jpg"));
+        assert_eq!(
+            unique_path(&dir, OsStr::new("a.jpg"), false),
+            dir.join("a.jpg")
+        );
         fs::write(dir.join("a.jpg"), b"x").unwrap();
         assert_eq!(
-            unique_path(&dir, OsStr::new("a.jpg")),
+            unique_path(&dir, OsStr::new("a.jpg"), false),
             dir.join("a (2).jpg")
         );
         fs::write(dir.join("a (2).jpg"), b"x").unwrap();
         assert_eq!(
-            unique_path(&dir, OsStr::new("a.jpg")),
+            unique_path(&dir, OsStr::new("a.jpg"), false),
             dir.join("a (3).jpg")
         );
         fs::write(dir.join(".hidden"), b"x").unwrap();
         assert_eq!(
-            unique_path(&dir, OsStr::new(".hidden")),
+            unique_path(&dir, OsStr::new(".hidden"), false),
             dir.join(".hidden (2)")
+        );
+        fs::create_dir(dir.join("2026.12 Trip")).unwrap();
+        assert_eq!(
+            unique_path(&dir, OsStr::new("2026.12 Trip"), true),
+            dir.join("2026.12 Trip (2)")
         );
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -499,5 +568,17 @@ mod tests {
         assert!(check_no_drive(Path::new("/"), &drives).is_err());
         let dir = std::env::temp_dir().join(format!("fastviz-drive-{}", std::process::id()));
         assert!(check_no_drive(&dir, &drives).is_ok());
+
+        // Symlinked ancestor into a real folder containing a mountpoint is caught,
+        // while copying a folder into itself through a symlink is refused.
+        let root = std::env::temp_dir().join(format!("fastviz-symlink-{}", std::process::id()));
+        let real_src = root.join("src");
+        let sub = real_src.join("sub");
+        let link = root.join("link");
+        fs::create_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(&real_src, &link).unwrap();
+        assert!(copy_into(&real_src, &link.join("sub"), &mut || {}).is_err());
+        assert!(check_no_drive(&link.join("sub"), std::slice::from_ref(&sub)).is_err());
+        fs::remove_dir_all(&root).unwrap();
     }
 }

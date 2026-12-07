@@ -803,15 +803,7 @@ impl Window {
                         .is_some_and(|item| pending.removed.contains(&item.entry().path))
                 });
             }
-            for index in (0..self.store.n_items()).rev() {
-                let Some(item) = self.store.item(index).and_downcast::<FileItem>() else {
-                    continue;
-                };
-                if pending.removed.contains(&item.entry().path) {
-                    self.tally([item.entry()], true);
-                    self.store.remove(index);
-                }
-            }
+            self.remove_where(|item| pending.removed.contains(&item.entry().path), true);
             pending.removed.clear();
         }
 

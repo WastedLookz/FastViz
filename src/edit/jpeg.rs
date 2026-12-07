@@ -29,11 +29,12 @@ struct Segment {
     body: Range<usize>,
 }
 
-/// The segments between SOI and the image data (or the end of `data`).
-fn segments(data: &[u8]) -> Vec<Segment> {
+/// The segments between SOI and the image data (or the end of `data`), and
+/// whether SOS/EOI was reached (so all metadata segments were seen).
+fn segments(data: &[u8]) -> (Vec<Segment>, bool) {
     let mut out = Vec::new();
     if !data.starts_with(&[0xFF, 0xD8]) {
-        return out;
+        return (out, false);
     }
     let mut at = 2;
     while data.get(at) == Some(&0xFF) {
@@ -46,7 +47,16 @@ fn segments(data: &[u8]) -> Vec<Segment> {
         };
         // Start of scan or end of image: no more metadata.
         if marker == 0xDA || marker == 0xD9 {
+            return (out, true);
+        }
+        // Byte-stuffed 0xFF00 is not a marker.
+        if marker == 0x00 {
             break;
+        }
+        // Standalone markers (TEM, RST0-RST7, SOI) carry no length field.
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            at = marker_at + 1;
+            continue;
         }
         let Some(length) = data.get(marker_at + 1..marker_at + 3) else {
             break;
@@ -63,7 +73,7 @@ fn segments(data: &[u8]) -> Vec<Segment> {
         });
         at = end;
     }
-    out
+    (out, false)
 }
 
 /// The EXIF block's TIFF data within `data`.
@@ -116,8 +126,9 @@ pub fn rotate(path: &Path, turns: u8) -> Result<Option<Vec<u8>>, String> {
         .take(PREFIX as u64)
         .read_to_end(&mut prefix)
         .map_err(|e| e.to_string())?;
-    let segments = segments(&prefix);
-    if let Some(range) = exif_range(&prefix, &segments)
+    let (segments, complete) = segments(&prefix);
+    if complete
+        && let Some(range) = exif_range(&prefix, &segments)
         && let Some((tiff, at, value)) = tiff::orientation(&prefix[range.clone()])
     {
         let value = orientation_after(value, turns);
@@ -127,9 +138,21 @@ pub fn rotate(path: &Path, turns: u8) -> Result<Option<Vec<u8>>, String> {
         }
         return Ok(None);
     }
-    drop(file);
     let mut data = std::fs::read(path).map_err(|e| e.to_string())?;
-    let segments = self::segments(&data);
+    let (segments, _) = self::segments(&data);
+    // EXIF or XMP may sit past `PREFIX` (e.g. after a large ICC profile); if
+    // the orientation tag is already there, we can still update it in place.
+    if let Some(range) = exif_range(&data, &segments)
+        && let Some((tiff, at, value)) = tiff::orientation(&data[range.clone()])
+    {
+        let value = orientation_after(value, turns);
+        write_at(&file, &tiff.u16_bytes(value), range.start + at)?;
+        for digit in xmp_orientation(&data, &segments) {
+            write_at(&file, &[b'0' + value as u8], digit)?;
+        }
+        return Ok(None);
+    }
+    drop(file);
     let value = orientation_after(1, turns);
     for digit in xmp_orientation(&data, &segments) {
         data[digit] = b'0' + value as u8;
@@ -171,7 +194,8 @@ fn write_at(file: &File, bytes: &[u8], at: usize) -> Result<(), String> {
 
 /// The picture's orientation tag (1 if there is none).
 fn orientation(data: &[u8]) -> u16 {
-    exif_range(data, &segments(data))
+    let (segments, _) = segments(data);
+    exif_range(data, &segments)
         .and_then(|range| tiff::orientation(&data[range]))
         .map_or(1, |(_, _, value)| value)
 }
@@ -200,11 +224,17 @@ pub fn crop(data: &[u8], rect: Rect) -> Result<Vec<u8>, String> {
 /// EXIF thumbnail (still the whole picture) and pixel size, and the MPF
 /// index of extra images that were after the original's end.
 fn tidy(mut data: Vec<u8>, width: u32, height: u32) -> Vec<u8> {
-    let segments = segments(&data);
+    let (segments, _) = segments(&data);
     if let Some(range) = exif_range(&data, &segments) {
         let tiff = &mut data[range];
         let _ = tiff::drop_thumbnail(tiff);
         let _ = tiff::set_pixel_size(tiff, width, height);
+    }
+    let has_mpf = segments
+        .iter()
+        .any(|s| s.marker == APP2 && data[s.body.clone()].starts_with(MPF));
+    if !has_mpf {
+        return data;
     }
     let mut out = Vec::with_capacity(data.len());
     let mut copied = 0;
@@ -300,5 +330,30 @@ mod tests {
         let stored = decoder.decode_scaled(&cropped, 10_000).unwrap();
         assert_eq!(stored.dimensions(), (100, 240));
         assert!(stored.get_pixel(50, 120)[2] < 40);
+    }
+
+    #[test]
+    fn rotates_exif_beyond_prefix_without_losing_orientation() {
+        let base = jpeg();
+        let path = temp("deep-exif.jpg", &base);
+        // Add EXIF with orientation 6 first.
+        let mut with_exif = rotate(&path, 1).unwrap().unwrap();
+        assert_eq!(orientation(&with_exif), 6);
+        // Push the EXIF segment past PREFIX (256 KB) using dummy APP2 segments
+        // and include a standalone TEM marker (0xFF 0x01) before EXIF.
+        let mut padding = Vec::new();
+        padding.extend_from_slice(&[0xFF, 0x01]);
+        for _ in 0..5 {
+            padding.extend_from_slice(&[0xFF, APP2, 0xFF, 0xFF]);
+            padding.resize(padding.len() + 0xFFFD, 0);
+        }
+        with_exif.splice(2..2, padding);
+        std::fs::write(&path, &with_exif).unwrap();
+
+        // Rotating right again should compose 6 + 1 -> 3 in place (not reset to 6).
+        assert!(rotate(&path, 1).unwrap().is_none());
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(orientation(&after), 3);
+        std::fs::remove_file(&path).unwrap();
     }
 }

@@ -339,8 +339,7 @@ impl Playback {
         if self.is_active() && self.has_frame.get() {
             trace_frames(&player);
         }
-        self.loads.set(self.loads.get() + 1);
-        self.entry.set(self.loads.get());
+        let next_entry = self.loads.get() + 1;
         self.started.set(false);
         self.has_frame.set(false);
         self.failed.set(false);
@@ -352,9 +351,16 @@ impl Playback {
         self.set_paused(&player, false);
         self.rotation.set(turns % 4);
         player.set_string("video-rotate", rotate_option(turns));
-        if let Err(e) = player.load(path) {
-            trace!("video: can't load {}: {e}", path.display());
-            self.failed.set(true);
+        match player.load(path) {
+            Ok(()) => {
+                self.loads.set(next_entry);
+                self.entry.set(next_entry);
+            }
+            Err(e) => {
+                trace!("video: can't load {}: {e}", path.display());
+                self.entry.set(0);
+                self.failed.set(true);
+            }
         }
         self.area.queue_render();
         self.update_controls();

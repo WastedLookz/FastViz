@@ -155,13 +155,14 @@ pub fn details(path: &Path) -> Option<Details> {
         let value = f64::from(dms[0]) + f64::from(dms[1]) / 60.0 + f64::from(dms[2]) / 3600.0;
         if negative { -value } else { value }
     };
-    let gps = (out.gps != 0 && out.latitude[0] + out.longitude[0] != 0.0).then(|| {
-        (
-            degrees(out.latitude, out.latref as u8 == b'S'),
-            degrees(out.longitude, out.longref as u8 == b'W'),
-            f64::from(out.altitude),
-        )
-    });
+    let gps =
+        (out.gps != 0 && out.latitude.iter().chain(&out.longitude).any(|&v| v != 0.0)).then(|| {
+            (
+                degrees(out.latitude, out.latref as u8 == b'S'),
+                degrees(out.longitude, out.longref as u8 == b'W'),
+                f64::from(out.altitude),
+            )
+        });
     Some(Details {
         make: text(&out.make),
         model: text(&out.model),
