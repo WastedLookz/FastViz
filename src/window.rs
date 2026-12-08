@@ -28,6 +28,7 @@ use crate::watch::FolderWatch;
 mod files;
 mod fullscreen;
 mod properties;
+mod transfer;
 
 pub struct Window {
     window: adw::ApplicationWindow,
@@ -113,6 +114,10 @@ pub struct Window {
     recheck_queued: Cell<bool>,
     /// File operations running.
     ops_running: Cell<u32>,
+    /// Copies, moves and deletions in progress, in the status bar.
+    transfers: Rc<transfer::Transfers>,
+    /// Asked to quit once the running transfers are cancelled.
+    quitting: Cell<bool>,
     /// The scanned folder whose listing the grid holds, and whether it has
     /// hidden files; `None` until its scan is done (or if it failed).
     listed: RefCell<Option<(PathBuf, bool)>>,
@@ -177,6 +182,8 @@ impl Window {
             .spacing(12)
             .css_classes(["fv-statusbar"])
             .build();
+        let transfers = transfer::Transfers::new();
+        statusbar.append(&transfers.widget);
         statusbar.append(&count_label);
         statusbar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
         statusbar.append(&selection_label);
@@ -375,6 +382,8 @@ impl Window {
             checking: Cell::new(false),
             recheck_queued: Cell::new(false),
             ops_running: Cell::new(0),
+            transfers,
+            quitting: Cell::new(false),
             listed: RefCell::default(),
             listing_dirty: Cell::new(false),
         });
@@ -844,6 +853,10 @@ impl Window {
         // for the window's lifetime.
         let this = self.clone();
         self.window.connect_close_request(move |_| {
+            // Files being copied, moved or deleted: ask first.
+            if this.hold_close() {
+                return glib::Propagation::Stop;
+            }
             this.save_settings();
             this.save_listing(true);
             // Or the hidden viewer window would keep the app running.

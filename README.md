@@ -27,7 +27,8 @@ a simple, modern GTK 4 look.
 - Search the open folder by name
 - Accent color from the desktop theme, or one of nine to pick from
 - Cut, copy, paste, rename, new folders and move to Trash with undo, working with Files
-- Properties: type, size, dimensions, dates, camera and lens; a folder's contents and total size
+- Copy and move progress in the status bar, with files and time left and a cancel button; quitting during one asks first
+- Properties: type, size, dimensions, dates, camera and lens; a folder's contents and total size; a drive's used and free space
 - Slideshows, optionally stretching smaller photos to fill the screen
 
 ## Install
@@ -109,7 +110,7 @@ flatpak run org.flatpak.Builder --user --install --install-deps-from=flathub \
 | F2 | Rename |
 | Shift+Ctrl+N | New folder |
 | Alt+Enter | Properties |
-| Delete, Shift+Delete | Move to Trash, delete permanently |
+| Delete, Shift+Delete | Move to Trash, delete permanently (folder tree: Delete asks, then moves to Trash) |
 | F5 | Slideshow |
 | F9 | Show or hide the folder tree |
 | Ctrl+H | Show hidden folders |

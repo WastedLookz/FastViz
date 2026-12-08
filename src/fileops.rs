@@ -4,6 +4,13 @@
 //! Nothing is ever overwritten: a name that is taken in the destination gets
 //! " (2)", " (3)", ... before its extension. Drives are never moved, trashed
 //! or deleted, nor folders with a drive mounted inside.
+//!
+//! A copy (or a move to another drive) first counts the files and bytes it
+//! will copy, then reports the bytes copied as it goes, so the window can
+//! show how far along it is and how long is left. Copies, moves, trashing and
+//! deleting can be cancelled: they stop at once (or after the item in hand,
+//! for trashing and deleting), and an item that was being copied when
+//! cancelled is removed from the destination, so nothing is left half-done.
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -46,6 +53,9 @@ impl Op {
     }
 }
 
+/// How often counting and copying report progress.
+const REPORT_EVERY: Duration = Duration::from_millis(100);
+
 pub enum Report {
     /// About to handle item `done` (of `total`), called `name`.
     Progress {
@@ -53,8 +63,22 @@ pub enum Report {
         total: usize,
         name: String,
     },
-    /// Files copied so far within the current item (a folder being copied).
-    Files(usize),
+    /// Counting what is to be copied: files and bytes found so far.
+    Preparing {
+        files: u64,
+        bytes: u64,
+    },
+    /// What the job will copy in all (more can be added later, when a move
+    /// turns out to cross drives after all).
+    Totals {
+        files: u64,
+        bytes: u64,
+    },
+    /// Files and bytes copied so far, over the whole job.
+    Copied {
+        files: u64,
+        bytes: u64,
+    },
     /// A file or folder now exists (pasted, renamed, created, restored).
     Added(Entry),
     /// No longer in its folder (moved away, trashed, deleted, renamed).
@@ -72,22 +96,32 @@ pub enum Report {
     NoTrash(Vec<PathBuf>),
     Done {
         succeeded: usize,
+        /// Stopped early by the cancellable.
+        cancelled: bool,
     },
 }
 
-pub fn start(op: Op) -> async_channel::Receiver<Report> {
+/// Runs `op` on a worker thread. Cancelling the returned cancellable stops it.
+pub fn start(op: Op) -> (async_channel::Receiver<Report>, gio::Cancellable) {
     let (tx, rx) = async_channel::unbounded();
+    let cancel = gio::Cancellable::new();
+    let worker_cancel = cancel.clone();
     std::thread::Builder::new()
         .name("fileops".into())
         .spawn(move || {
-            let succeeded = run(op, &tx);
-            let _ = tx.send_blocking(Report::Done { succeeded });
+            let (succeeded, cancelled) = run(op, &tx, &worker_cancel);
+            let _ = tx.send_blocking(Report::Done {
+                succeeded,
+                cancelled,
+            });
         })
         .expect("failed to spawn file operation thread");
-    rx
+    (rx, cancel)
 }
 
-fn run(op: Op, tx: &async_channel::Sender<Report>) -> usize {
+/// Does `op`; returns how many items succeeded and whether it was cancelled
+/// before it was done.
+fn run(op: Op, tx: &async_channel::Sender<Report>, cancel: &gio::Cancellable) -> (usize, bool) {
     let send = |report| {
         let _ = tx.send_blocking(report);
     };
@@ -107,43 +141,72 @@ fn run(op: Op, tx: &async_channel::Sender<Report>) -> usize {
                 .into_owned(),
         });
     };
-    // Counts files copied, throttled so large folder copies don't flood the UI channel.
-    let counter = || {
-        let mut files = 0usize;
-        let mut last = Instant::now();
-        move || {
-            files += 1;
-            if files == 1 || last.elapsed() >= Duration::from_millis(50) {
-                send(Report::Files(files));
-                last = Instant::now();
-            }
-        }
-    };
     let drives = mount_points();
     let mut succeeded = 0;
+    let mut stopped = false;
     match op {
         Op::Copy(sources, dir) => {
+            let all: Vec<&Path> = sources.iter().map(PathBuf::as_path).collect();
+            let (files, bytes) = tally(&all, cancel, &send);
+            let mut copied = Copied::new(cancel, &send, files, bytes);
             for (done, source) in sources.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    stopped = true;
+                    break;
+                }
                 progress(done, &sources);
-                match copy_into(source, &dir, &mut counter()) {
+                match copy_into(source, &dir, &mut copied) {
                     Ok(target) => {
                         succeeded += 1;
                         added(&target);
                     }
+                    Err(e) if is_cancel(&e) => {
+                        stopped = true;
+                        break;
+                    }
                     Err(e) => send(failed(source, e)),
                 }
             }
+            copied.report(0, true);
         }
         Op::Move(sources, dir) => {
+            // Drives stay put; refused before counting, which would walk them.
+            let mut movable = Vec::with_capacity(sources.len());
+            for source in sources {
+                match check_no_drive(&source, &drives) {
+                    Ok(()) => movable.push(source),
+                    Err(e) => send(failed(&source, e)),
+                }
+            }
+            let sources = movable;
+            // What lives on another drive is copied, so it is counted first.
+            let dir_device = fs::metadata(&dir).map(|m| m.dev()).ok();
+            let crossing: Vec<&Path> = sources
+                .iter()
+                .filter(|source| source.parent() != Some(dir.as_path()))
+                .filter(|source| {
+                    fs::symlink_metadata(source).is_ok_and(|m| Some(m.dev()) != dir_device)
+                })
+                .map(PathBuf::as_path)
+                .collect();
+            let mut copied = if crossing.is_empty() {
+                Copied::new(cancel, &send, 0, 0)
+            } else {
+                let (files, bytes) = tally(&crossing, cancel, &send);
+                Copied::new(cancel, &send, files, bytes)
+            };
             for (done, source) in sources.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    stopped = true;
+                    break;
+                }
                 progress(done, &sources);
                 if source.parent() == Some(dir.as_path()) {
                     succeeded += 1;
                     continue;
                 }
-                match check_no_drive(source, &drives)
-                    .and_then(|()| move_into(source, &dir, &mut counter()))
-                {
+                let counted = crossing.contains(&source.as_path());
+                match move_into(source, &dir, &mut copied, counted) {
                     Ok(target) => {
                         succeeded += 1;
                         send(Report::Moved {
@@ -153,13 +216,22 @@ fn run(op: Op, tx: &async_channel::Sender<Report>) -> usize {
                         send(Report::Removed(source.clone()));
                         added(&target);
                     }
+                    Err(e) if is_cancel(&e) => {
+                        stopped = true;
+                        break;
+                    }
                     Err(e) => send(failed(source, e)),
                 }
             }
+            copied.report(0, true);
         }
         Op::Trash(paths) => {
             let mut no_trash = Vec::new();
             for (done, path) in paths.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    stopped = true;
+                    break;
+                }
                 progress(done, &paths);
                 if let Err(e) = check_no_drive(path, &drives) {
                     send(failed(path, e));
@@ -185,6 +257,10 @@ fn run(op: Op, tx: &async_channel::Sender<Report>) -> usize {
         }
         Op::Delete(paths) => {
             for (done, path) in paths.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    stopped = true;
+                    break;
+                }
                 progress(done, &paths);
                 match check_no_drive(path, &drives).and_then(|()| remove(path)) {
                     Ok(()) => {
@@ -255,7 +331,135 @@ fn run(op: Op, tx: &async_channel::Sender<Report>) -> usize {
             }
         }
     }
-    succeeded
+    (succeeded, stopped)
+}
+
+/// Files and bytes copied so far, reported to the window now and then.
+struct Copied<'a> {
+    cancel: &'a gio::Cancellable,
+    send: &'a dyn Fn(Report),
+    files: u64,
+    bytes: u64,
+    total_files: u64,
+    total_bytes: u64,
+    last: Option<Instant>,
+    /// Least time between reports.
+    every: Duration,
+}
+
+impl<'a> Copied<'a> {
+    /// Starts counting a copy of `files` files and `bytes` bytes, and says so.
+    fn new(cancel: &'a gio::Cancellable, send: &'a dyn Fn(Report), files: u64, bytes: u64) -> Self {
+        if files > 0 {
+            send(Report::Totals { files, bytes });
+        }
+        Self {
+            cancel,
+            send,
+            files: 0,
+            bytes: 0,
+            total_files: files,
+            total_bytes: bytes,
+            last: None,
+            every: REPORT_EVERY,
+        }
+    }
+
+    /// Reports progress, with `partial` bytes of the file in hand; at most
+    /// every `REPORT_EVERY` unless `now`.
+    fn report(&mut self, partial: u64, now: bool) {
+        if self.total_files == 0 {
+            return;
+        }
+        if now || self.last.is_none_or(|last| last.elapsed() >= self.every) {
+            (self.send)(Report::Copied {
+                files: self.files,
+                bytes: self.bytes + partial,
+            });
+            self.last = Some(Instant::now());
+        }
+    }
+
+    fn file_done(&mut self, bytes: u64) {
+        self.files += 1;
+        self.bytes += bytes;
+        self.report(0, false);
+    }
+
+    /// More to copy than counted at the start.
+    fn add_totals(&mut self, files: u64, bytes: u64) {
+        self.total_files += files;
+        self.total_bytes += bytes;
+        (self.send)(Report::Totals {
+            files: self.total_files,
+            bytes: self.total_bytes,
+        });
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.cancel.is_cancelled() {
+            Err(cancelled())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// The error a cancelled copy returns.
+fn cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "cancelled")
+}
+
+fn is_cancel(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Interrupted
+}
+
+/// Files and bytes in `paths`, as a copy sees them (symlinks are copied as
+/// links, not followed), reporting the count now and then. Stops early when
+/// cancelled.
+fn tally(paths: &[&Path], cancel: &gio::Cancellable, send: &dyn Fn(Report)) -> (u64, u64) {
+    let (mut files, mut bytes) = (0u64, 0u64);
+    let mut last = Instant::now();
+    for path in paths {
+        let mut stack = Vec::new();
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => stack.push(path.to_path_buf()),
+            Ok(metadata) => {
+                files += 1;
+                if metadata.is_file() {
+                    bytes += metadata.len();
+                }
+            }
+            Err(_) => {}
+        }
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if cancel.is_cancelled() {
+                    return (files, bytes);
+                }
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => stack.push(entry.path()),
+                    Ok(kind) => {
+                        files += 1;
+                        if kind.is_file()
+                            && let Ok(metadata) = entry.metadata()
+                        {
+                            bytes += metadata.len();
+                        }
+                    }
+                    Err(_) => {}
+                }
+                if last.elapsed() >= REPORT_EVERY {
+                    send(Report::Preparing { files, bytes });
+                    last = Instant::now();
+                }
+            }
+        }
+    }
+    (files, bytes)
 }
 
 fn failed(path: &Path, error: io::Error) -> Report {
@@ -364,7 +568,7 @@ fn unique_path(dir: &Path, name: &OsStr, is_dir: bool) -> PathBuf {
         .expect("some numbered name is free")
 }
 
-fn copy_into(source: &Path, dir: &Path, copied: &mut dyn FnMut()) -> io::Result<PathBuf> {
+fn copy_into(source: &Path, dir: &Path, copied: &mut Copied) -> io::Result<PathBuf> {
     if is_inside(dir, source) {
         return Err(io::Error::other("can't copy a folder into itself"));
     }
@@ -373,13 +577,29 @@ fn copy_into(source: &Path, dir: &Path, copied: &mut dyn FnMut()) -> io::Result<
         .ok_or_else(|| io::Error::other("no file name"))?;
     let is_dir = fs::symlink_metadata(source).is_ok_and(|m| m.is_dir());
     let target = unique_path(dir, name, is_dir);
-    copy_tree(source, &target, copied)?;
+    copy_fresh(source, &target, copied)?;
     Ok(target)
 }
 
+/// Copies `source` to `target`, a name `unique_path` just found free. If
+/// the copy is cancelled part way, what it made there is removed: the name
+/// was free a moment ago and creating it never replaces anything, so
+/// whatever is there is this copy's.
+fn copy_fresh(source: &Path, target: &Path, copied: &mut Copied) -> io::Result<()> {
+    let result = copy_tree(source, target, copied);
+    if let Err(e) = &result
+        && is_cancel(e)
+        && fs::symlink_metadata(target).is_ok()
+    {
+        let _ = remove(target);
+    }
+    result
+}
+
 /// Copies a file (keeping its dates and permissions) or a folder
-/// recursively, calling `copied` after each file.
-fn copy_tree(source: &Path, target: &Path, copied: &mut dyn FnMut()) -> io::Result<()> {
+/// recursively, counting what it copies in `copied`.
+fn copy_tree(source: &Path, target: &Path, copied: &mut Copied) -> io::Result<()> {
+    copied.check()?;
     let metadata = fs::symlink_metadata(source)?;
     if metadata.is_dir() {
         fs::create_dir(target)?;
@@ -391,21 +611,32 @@ fn copy_tree(source: &Path, target: &Path, copied: &mut dyn FnMut()) -> io::Resu
     }
     if metadata.file_type().is_symlink() {
         std::os::unix::fs::symlink(fs::read_link(source)?, target)?;
-    } else {
-        gio::File::for_path(source)
-            .copy(
-                &gio::File::for_path(target),
-                gio::FileCopyFlags::ALL_METADATA | gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
-                None::<&gio::Cancellable>,
-                None,
-            )
-            .map_err(|e| io::Error::other(e.message().to_owned()))?;
+        copied.file_done(0);
+        return Ok(());
     }
-    copied();
+    let cancel = copied.cancel.clone();
+    gio::File::for_path(source)
+        .copy(
+            &gio::File::for_path(target),
+            gio::FileCopyFlags::ALL_METADATA | gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
+            Some(&cancel),
+            Some(&mut |current, _| copied.report(current.max(0) as u64, false)),
+        )
+        .map_err(|e| {
+            if e.matches(gio::IOErrorEnum::Cancelled) {
+                cancelled()
+            } else {
+                io::Error::other(e.message().to_owned())
+            }
+        })?;
+    copied.file_done(metadata.len());
     Ok(())
 }
 
-fn move_into(source: &Path, dir: &Path, copied: &mut dyn FnMut()) -> io::Result<PathBuf> {
+/// Moves `source` into `dir`. A move to another drive copies, then removes
+/// the original once the copy is complete; `counted` says whether `source`
+/// is in the copy's totals already.
+fn move_into(source: &Path, dir: &Path, copied: &mut Copied, counted: bool) -> io::Result<PathBuf> {
     if is_inside(dir, source) {
         return Err(io::Error::other("can't move a folder into itself"));
     }
@@ -418,7 +649,13 @@ fn move_into(source: &Path, dir: &Path, copied: &mut dyn FnMut()) -> io::Result<
         Ok(()) => Ok(target),
         // Another drive: copy, and remove the original only once that worked.
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
-            copy_tree(source, &target, copied)?;
+            if !counted {
+                let (files, bytes) = tally(&[source], copied.cancel, &|_| {});
+                copied.add_totals(files, bytes);
+            }
+            copy_fresh(source, &target, copied)?;
+            // Not cancellable from here: the copy is whole, and stopping
+            // half way would leave half the original.
             remove(source)?;
             Ok(target)
         }
@@ -515,7 +752,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let create = |name: &str| {
             let (tx, rx) = async_channel::unbounded();
-            let done = run(Op::NewFolder(dir.clone(), name.to_owned()), &tx);
+            let cancel = gio::Cancellable::new();
+            let (done, _) = run(Op::NewFolder(dir.clone(), name.to_owned()), &tx, &cancel);
             let added: Vec<PathBuf> = std::iter::from_fn(|| rx.try_recv().ok())
                 .filter_map(|report| match report {
                     Report::Added(entry) => Some(entry.path),
@@ -534,6 +772,21 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Runs `f` with a progress counter that reports into `reports`.
+    fn with_copied<T>(
+        cancel: &gio::Cancellable,
+        reports: &mut Vec<Report>,
+        f: impl FnOnce(&mut Copied) -> T,
+    ) -> T {
+        let collected = std::cell::RefCell::new(Vec::new());
+        let send = |report| collected.borrow_mut().push(report);
+        let mut copied = Copied::new(cancel, &send, 1, 0);
+        copied.every = Duration::ZERO;
+        let result = f(&mut copied);
+        reports.extend(collected.into_inner());
+        result
+    }
+
     #[test]
     fn copy_and_move_folders() {
         let root = std::env::temp_dir().join(format!("fastviz-ops-{}", std::process::id()));
@@ -541,17 +794,71 @@ mod tests {
         fs::create_dir_all(src.join("inner")).unwrap();
         fs::create_dir_all(&dst).unwrap();
         fs::write(src.join("inner/photo.jpg"), b"jpeg").unwrap();
+        fs::write(src.join("notes.txt"), b"hello").unwrap();
 
-        let mut files = 0;
-        let copied = copy_into(&src, &dst, &mut || files += 1).unwrap();
+        let cancel = gio::Cancellable::new();
+        let none = &mut Vec::new();
+        let counted = tally(&[src.as_path()], &cancel, &|_| {});
+        assert_eq!(counted, (2, 9));
+
+        let mut reports = Vec::new();
+        let (copied, files, bytes) = with_copied(&cancel, &mut reports, |c| {
+            let target = copy_into(&src, &dst, c).unwrap();
+            (target, c.files, c.bytes)
+        });
         assert_eq!(fs::read(copied.join("inner/photo.jpg")).unwrap(), b"jpeg");
-        assert_eq!(files, 1);
-        let again = copy_into(&src, &dst, &mut || {}).unwrap();
+        assert_eq!((files, bytes), (2, 9));
+        assert!(
+            reports
+                .iter()
+                .any(|r| matches!(r, Report::Copied { files: 2, bytes: 9 }))
+        );
+        let again = with_copied(&cancel, none, |c| copy_into(&src, &dst, c)).unwrap();
         assert_eq!(again, dst.join("src (2)"));
-        assert!(copy_into(&src, &src.join("inner"), &mut || {}).is_err());
+        assert!(with_copied(&cancel, none, |c| copy_into(&src, &src.join("inner"), c)).is_err());
 
-        let moved = move_into(&src, &dst.join("src (2)"), &mut || {}).unwrap();
+        let moved = with_copied(&cancel, none, |c| {
+            move_into(&src, &dst.join("src (2)"), c, false)
+        })
+        .unwrap();
         assert!(!src.exists() && moved.join("inner/photo.jpg").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn cancelled_copies_leave_nothing_behind() {
+        let root = std::env::temp_dir().join(format!("fastviz-cancel-{}", std::process::id()));
+        let (src, dst) = (root.join("src"), root.join("dst"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        for i in 0..5 {
+            fs::write(src.join(format!("{i}.jpg")), b"jpeg").unwrap();
+        }
+        // Cancelled after the second file: the half-copied folder goes.
+        let cancel = gio::Cancellable::new();
+        let stopper = cancel.clone();
+        let send = move |report| {
+            if let Report::Copied { files: 2.., .. } = report {
+                stopper.cancel();
+            }
+        };
+        let mut copied = Copied::new(&cancel, &send, 5, 20);
+        copied.every = Duration::ZERO;
+        let result = copy_into(&src, &dst, &mut copied);
+        assert!(result.as_ref().is_err_and(is_cancel));
+        assert_eq!(copied.files, 2);
+        assert!(!dst.join("src").exists());
+        assert_eq!(fs::read_dir(&src).unwrap().count(), 5);
+
+        // A move cancelled before it starts leaves the original where it was.
+        let cancel = gio::Cancellable::new();
+        cancel.cancel();
+        let (tx, _rx) = async_channel::unbounded();
+        assert_eq!(
+            run(Op::Move(vec![src.clone()], dst.clone()), &tx, &cancel),
+            (0, true)
+        );
+        assert!(src.join("0.jpg").exists());
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -577,7 +884,15 @@ mod tests {
         let link = root.join("link");
         fs::create_dir_all(&sub).unwrap();
         std::os::unix::fs::symlink(&real_src, &link).unwrap();
-        assert!(copy_into(&real_src, &link.join("sub"), &mut || {}).is_err());
+        let cancel = gio::Cancellable::new();
+        assert!(
+            with_copied(&cancel, &mut Vec::new(), |c| copy_into(
+                &real_src,
+                &link.join("sub"),
+                c
+            ))
+            .is_err()
+        );
         assert!(check_no_drive(&link.join("sub"), std::slice::from_ref(&sub)).is_err());
         fs::remove_dir_all(&root).unwrap();
     }

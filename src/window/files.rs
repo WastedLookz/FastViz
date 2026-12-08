@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use adw::prelude::*;
 use gtk::{gdk, gio, glib, graphene};
 
-use super::{Window, display_name, group_digits};
+use super::{Window, display_name, transfer};
 use crate::fileops::{self, Op, Report};
 use crate::grid;
 use crate::media::Kind;
@@ -92,6 +92,9 @@ impl Window {
         add_for_folder("paste-into", |this, folder| this.paste_into(folder));
         add_for_folder("new-folder-in", |this, folder| this.new_folder(folder));
         add_for_folder("rename-folder", |this, folder| this.rename_folder(folder));
+        add_for_folder("trash-folder", |this, folder| {
+            this.confirm_trash_folder(folder)
+        });
         add_for_folder("folder-properties", |this, folder| {
             this.show_folder_properties(folder)
         });
@@ -130,8 +133,12 @@ impl Window {
         self.paned.add_controller(pane_keys);
         // The tree's keys act on its selected folder, which is the open one.
         let tree_keys = gtk::ShortcutController::new();
-        let tree_bindings: [(&str, FolderAction); 5] = [
+        let tree_bindings: [(&str, FolderAction); 7] = [
             ("F2", |this, folder| this.rename_folder(folder)),
+            ("Delete", |this, folder| this.confirm_trash_folder(folder)),
+            ("KP_Delete", |this, folder| {
+                this.confirm_trash_folder(folder)
+            }),
             ("<Control>x", |this, folder| this.copy_folder(folder, true)),
             ("<Control>c", |this, folder| this.copy_folder(folder, false)),
             ("<Control>v", |this, folder| this.paste_into(folder)),
@@ -181,6 +188,11 @@ impl Window {
                     let rename = gio::Menu::new();
                     rename.append_item(&folder_item("Rename…", "win.rename-folder", &folder));
                     menu.append_section(None, &rename);
+                    let trash = gio::Menu::new();
+                    let item = folder_item("Move to Trash…", "win.trash-folder", &folder);
+                    item.set_attribute_value("accel", Some(&"Delete".to_variant()));
+                    trash.append_item(&item);
+                    menu.append_section(None, &trash);
                 }
                 let properties = gio::Menu::new();
                 properties.append_item(&folder_item(
@@ -686,6 +698,32 @@ impl Window {
         dialog.present(Some(&self.front()));
     }
 
+    /// Asks, then moves a folder picked in the tree to the Trash (with Undo).
+    /// Home, the drives and Computer stay put. A drive without a Trash asks
+    /// again before deleting it for good.
+    fn confirm_trash_folder(self: &Rc<Self>, folder: PathBuf) {
+        if self.tree.is_root(&folder) {
+            return;
+        }
+        let dialog = adw::AlertDialog::builder()
+            .heading(format!("Move “{}” to the Trash?", display_name(&folder)))
+            .body("The folder and everything in it can be restored from the Trash.")
+            .default_response("cancel")
+            .close_response("cancel")
+            .build();
+        dialog.add_responses(&[("cancel", "Cancel"), ("trash", "Move to Trash")]);
+        dialog.set_response_appearance("trash", adw::ResponseAppearance::Destructive);
+        dialog.connect_response(
+            Some("trash"),
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |_, _| this.run(Op::Trash(vec![folder.clone()]), Job::Trash)
+            ),
+        );
+        dialog.present(Some(&self.window));
+    }
+
     /// Moves files to the Trash (with Undo), e.g. from the fullscreen viewer.
     pub(super) fn trash(self: &Rc<Self>, paths: Vec<PathBuf>) {
         if !paths.is_empty() {
@@ -707,7 +745,14 @@ impl Window {
             }
             _ => String::new(),
         };
-        let reports = fileops::start(op);
+        let (reports, cancel) = fileops::start(op);
+        // Copies, moves and deletions show in the status bar and can be cancelled.
+        let transfer = match job {
+            Job::Copy | Job::Move | Job::Trash | Job::Delete => {
+                Some(self.transfers.add(verb, cancel))
+            }
+            Job::Rename | Job::NewFolder | Job::Restore => None,
+        };
         let weak = Rc::downgrade(self);
         self.ops_running.set(self.ops_running.get() + 1);
         let running = OpRunning(weak.clone());
@@ -718,11 +763,14 @@ impl Window {
             let mut new_folders: Vec<PathBuf> = Vec::new();
             let mut failures: Vec<(PathBuf, String)> = Vec::new();
             let mut last_flush = Instant::now();
-            // The item in hand (done, total, name), for progress text.
-            let mut item = (0, 0, String::new());
-            let mut last_files = Instant::now();
             // Where the open folder went, if it (or a folder it is in) moved.
             let mut follow: Option<PathBuf> = None;
+            let progress = |this: &Window, update: &dyn Fn(&mut transfer::Progress)| {
+                if let Some(transfer) = &transfer {
+                    update(&mut transfer.progress.borrow_mut());
+                    this.transfers.refresh(false);
+                }
+            };
             while let Ok(report) = reports.recv().await {
                 let Some(this) = weak.upgrade() else {
                     return;
@@ -733,20 +781,16 @@ impl Window {
                             this.apply(&mut pending);
                             last_flush = Instant::now();
                         }
-                        // A single item only shows progress once it is a folder being copied.
-                        if total > 1 {
-                            this.count_label
-                                .set_text(&progress_text(verb, done, total, &name, 0));
-                        }
-                        item = (done, total, name);
+                        progress(&this, &|p| p.item(done, total, name.clone()));
                     }
-                    Report::Files(files) => {
-                        if last_files.elapsed() > Duration::from_millis(100) {
-                            let (done, total, name) = &item;
-                            this.count_label
-                                .set_text(&progress_text(verb, *done, *total, name, files));
-                            last_files = Instant::now();
-                        }
+                    Report::Preparing { files, bytes } => {
+                        progress(&this, &|p| p.preparing(files, bytes));
+                    }
+                    Report::Totals { files, bytes } => {
+                        progress(&this, &|p| p.totals(files, bytes, Instant::now()));
+                    }
+                    Report::Copied { files, bytes } => {
+                        progress(&this, &|p| p.copied(files, bytes, Instant::now()));
                     }
                     Report::Added(entry) => {
                         if entry.kind == Kind::Folder {
@@ -777,19 +821,113 @@ impl Window {
                         }
                     }
                     Report::Failed { path, error } => failures.push((path, error)),
-                    Report::NoTrash(paths) => this.confirm_delete(paths, true),
-                    Report::Done { succeeded } => {
+                    Report::NoTrash(paths) => {
+                        // Unless the window is closing: then nothing more is asked.
+                        if !this.quitting.get() {
+                            this.confirm_delete(paths, true);
+                        }
+                    }
+                    Report::Done {
+                        succeeded,
+                        cancelled,
+                    } => {
+                        if let Some(transfer) = &transfer {
+                            this.transfers.remove(transfer);
+                        }
                         this.apply(&mut pending);
                         this.tree.update_folders(&new_folders, &gone);
-                        this.finish(job, succeeded, &into, gone, &failures, &pending);
+                        // The open folder (or one it was in) went to the Trash or
+                        // was deleted: show the folder it was in.
+                        if follow.is_none() {
+                            let current = this.current.borrow().clone();
+                            follow = current.and_then(|current| {
+                                gone.iter()
+                                    .find(|path| current.starts_with(path))
+                                    .and_then(|path| path.parent())
+                                    .map(Path::to_path_buf)
+                            });
+                        }
+                        let outcome = Outcome {
+                            job,
+                            succeeded,
+                            cancelled,
+                        };
+                        this.finish(outcome, &into, gone, &failures, &pending);
                         if let Some(folder) = follow {
                             this.navigate(folder, true);
+                        }
+                        // Quitting waited for the transfers to stop.
+                        if this.quitting.get() && !this.transfers.is_busy() {
+                            this.window.close();
                         }
                         return;
                     }
                 }
             }
         });
+    }
+
+    /// Whether closing the window has to wait: files are being copied,
+    /// moved or deleted, so it asks whether to cancel that and quit. Asked
+    /// again while cancelling, it lets the window close.
+    pub(super) fn hold_close(self: &Rc<Self>) -> bool {
+        if !self.transfers.is_busy() || self.quitting.get() {
+            return false;
+        }
+        let Some((verb, status)) = self.transfers.summary() else {
+            return false;
+        };
+        let (heading, kept) = match verb {
+            "Copying" => (
+                "File Transfer in Progress",
+                "Quitting cancels it. What is copied already is kept; the item \
+                 being copied is removed from the destination.",
+            ),
+            "Moving" => (
+                "File Transfer in Progress",
+                "Quitting cancels it. What is moved already stays moved; the \
+                 item being moved stays where it was.",
+            ),
+            "Moving to Trash" => (
+                "Moving Files to the Trash",
+                "Quitting stops it. What is in the Trash already stays there.",
+            ),
+            _ => (
+                "Deleting Files",
+                "Quitting stops it. What is deleted already stays deleted.",
+            ),
+        };
+        let dialog = adw::AlertDialog::builder()
+            .heading(heading)
+            .body(format!("{status}\n\n{kept}"))
+            .default_response("keep")
+            .close_response("keep")
+            .build();
+        let quit = if matches!(verb, "Copying" | "Moving") {
+            "Cancel Transfer and Quit"
+        } else {
+            "Stop and Quit"
+        };
+        dialog.add_responses(&[("keep", "Don't Quit"), ("quit", quit)]);
+        dialog.set_response_appearance("quit", adw::ResponseAppearance::Destructive);
+        dialog.connect_response(
+            Some("quit"),
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |_, _| {
+                    this.quitting.set(true);
+                    if this.transfers.is_busy() {
+                        // The window closes when the last one has stopped.
+                        this.transfers.cancel_all();
+                    } else {
+                        this.window.close();
+                    }
+                }
+            ),
+        );
+        dialog.present(Some(&self.front()));
+        true
     }
 
     /// Applies a job's additions and removals to the grid.
@@ -837,13 +975,17 @@ impl Window {
 
     fn finish(
         self: &Rc<Self>,
-        job: Job,
-        succeeded: usize,
+        outcome: Outcome,
         into: &str,
         gone: Vec<PathBuf>,
         failures: &[(PathBuf, String)],
         pending: &Pending,
     ) {
+        let Outcome {
+            job,
+            succeeded,
+            cancelled,
+        } = outcome;
         self.update_count_status();
         // Select what was pasted, renamed or restored; after a removal,
         // move on to the next item.
@@ -883,10 +1025,25 @@ impl Window {
                 format!("{n} items")
             }
         };
+        // One item trashed (a folder from the tree, say) is named.
+        let trashed = match gone.as_slice() {
+            [one] => format!("“{}”", display_name(one)),
+            _ => items(succeeded),
+        };
         let message = match job {
+            Job::Copy if cancelled && succeeded == 0 => "Copying cancelled".to_owned(),
+            Job::Copy if cancelled => {
+                format!("Copying cancelled: pasted {}{into}", items(succeeded))
+            }
+            Job::Move if cancelled && succeeded == 0 => "Moving cancelled".to_owned(),
+            Job::Move if cancelled => format!("Moving cancelled: moved {}{into}", items(succeeded)),
+            Job::Trash if cancelled && succeeded == 0 => "Moving to Trash stopped".to_owned(),
+            Job::Trash if cancelled => format!("Stopped: moved {trashed} to Trash"),
+            Job::Delete if cancelled && succeeded == 0 => "Deleting stopped".to_owned(),
+            Job::Delete if cancelled => format!("Stopped: deleted {}", items(succeeded)),
             Job::Copy => format!("Pasted {}{into}", items(succeeded)),
             Job::Move => format!("Moved {}{into}", items(succeeded)),
-            Job::Trash => format!("Moved {} to Trash", items(succeeded)),
+            Job::Trash => format!("Moved {trashed} to Trash"),
             Job::Delete => format!("Deleted {}", items(succeeded)),
             Job::Restore => format!("Restored {}", items(succeeded)),
             Job::Rename => String::new(),
@@ -897,9 +1054,9 @@ impl Window {
                 pending.first_added.as_deref().unwrap_or_default()
             ),
         };
-        if succeeded > 0 && !message.is_empty() {
+        if (succeeded > 0 || cancelled) && !message.is_empty() && !self.quitting.get() {
             let toast = adw::Toast::new(&message);
-            if job == Job::Trash {
+            if job == Job::Trash && !gone.is_empty() {
                 toast.set_button_label(Some("Undo"));
                 toast.connect_button_clicked(glib::clone!(
                     #[weak(rename_to = this)]
@@ -922,6 +1079,13 @@ impl Window {
             self.toast(toast);
         }
     }
+}
+
+/// How a job ended.
+struct Outcome {
+    job: Job,
+    succeeded: usize,
+    cancelled: bool,
 }
 
 /// Counts a file operation as running until it is dropped. The folder
@@ -990,22 +1154,6 @@ fn folder_item(label: &str, action: &str, folder: &Path) -> gio::MenuItem {
     let item = gio::MenuItem::new(Some(label), None);
     item.set_action_and_target_value(Some(action), Some(&folder.to_variant()));
     item
-}
-
-/// "Copying 3 of 12…" or, for a single item, "Copying “Holiday”…"; a folder
-/// being copied adds the files done so far.
-fn progress_text(verb: &str, done: usize, total: usize, name: &str, files: usize) -> String {
-    let mut text = if total > 1 {
-        format!("{verb} {} of {total}…", done + 1)
-    } else {
-        format!("{verb} “{name}”…")
-    };
-    match files {
-        0 => {}
-        1 => text.push_str(" 1 file"),
-        n => text.push_str(&format!(" {} files", group_digits(n as u64))),
-    }
-    text
 }
 
 /// A menu item showing its (grid-local) shortcut.

@@ -2,7 +2,12 @@
 //! several items. What needs the disk (dates, camera details, a clip's
 //! length, a folder's contents) is read on a worker thread and fills in as
 //! it arrives; a folder's count runs until it's done or the dialog closes.
+//! A drive (a folder something is mounted on) shows its space instead: a
+//! ring of used and free space, filesystem and mount point; its contents
+//! aren't counted, which on a big drive would take minutes.
 
+use std::cell::Cell;
+use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
@@ -20,6 +25,7 @@ use crate::decode;
 use crate::grid;
 use crate::media::{Kind, Meta};
 use crate::model::FileItem;
+use crate::storage;
 
 /// How often a folder count reports progress.
 const REPORT_EVERY: Duration = Duration::from_millis(150);
@@ -77,8 +83,52 @@ impl Subject {
     }
 }
 
+/// A drive (or phone, or share) whose root the dialog describes.
+struct Drive {
+    name: String,
+    icon: gio::Icon,
+    /// "NTFS", "ext4"; empty if unknown.
+    filesystem: String,
+}
+
+impl Drive {
+    /// The drive mounted at `path`, from the volume monitor and the kernel's
+    /// mount table (both in memory, no disk access); `None` for a plain folder.
+    fn at(path: &Path) -> Option<Self> {
+        let mount = gio::VolumeMonitor::get()
+            .mounts()
+            .into_iter()
+            .find(|mount| mount.root().path().as_deref() == Some(path));
+        let filesystem = storage::filesystem_at(path);
+        if mount.is_none() && filesystem.is_none() {
+            return None;
+        }
+        let name = match &mount {
+            Some(mount) => mount
+                .volume()
+                .map_or_else(|| mount.name(), |volume| volume.name())
+                .to_string(),
+            None if path == Path::new("/") => "Computer".to_owned(),
+            None => display_name(path),
+        };
+        let icon = mount
+            .map(|mount| mount.icon())
+            .unwrap_or_else(|| gio::ThemedIcon::new("drive-harddisk").upcast());
+        Some(Self {
+            name,
+            icon,
+            filesystem: filesystem.unwrap_or_default(),
+        })
+    }
+}
+
 /// What the worker found.
 enum Update {
+    /// A drive's capacity and free space, in bytes.
+    Space {
+        size: u64,
+        free: u64,
+    },
     Modified(i64),
     Created(i64),
     Meta(Meta),
@@ -107,6 +157,7 @@ struct Rows {
     modified: adw::ActionRow,
     created: adw::ActionRow,
     camera: adw::PreferencesGroup,
+    usage: Option<Usage>,
     /// One folder: its contents. Several items: the selected files' bytes,
     /// to which the selected folders' contents add.
     single_folder: bool,
@@ -133,6 +184,10 @@ impl Window {
 
     fn show_properties(&self, subjects: Vec<Subject>) {
         let single = subjects.len() == 1;
+        let drive = match subjects.as_slice() {
+            [subject] if subject.kind == Kind::Folder => Drive::at(&subject.path),
+            _ => None,
+        };
         let page = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(18)
@@ -141,7 +196,11 @@ impl Window {
             .margin_start(18)
             .margin_end(18)
             .build();
-        page.append(&header(&subjects));
+        page.append(&header(&subjects, drive.as_ref()));
+        let usage = drive.is_some().then(Usage::new);
+        if let Some(usage) = &usage {
+            page.append(&usage.card);
+        }
 
         let group = adw::PreferencesGroup::new();
         let add = |title: &str, value: Option<String>| {
@@ -160,22 +219,34 @@ impl Window {
         let kind = if single { first.kind } else { Kind::Other };
         // The first row takes the keyboard focus: the first selectable
         // label would, and it selects all its text when it does.
-        let first_row = if single {
+        let first_row = if drive.is_some() {
+            add("Type", Some("Drive".to_owned()))
+        } else if single {
             add("Type", Some(type_text(first)))
         } else {
             add("Contents", Some(selection_text(&subjects)))
         };
+        if let Some(drive) = &drive
+            && !drive.filesystem.is_empty()
+        {
+            add("Filesystem", Some(drive.filesystem.clone()));
+        }
         let base_bytes: u64 = subjects.iter().filter_map(|s| s.size).sum();
         let has_folders = subjects.iter().any(|s| s.kind == Kind::Folder);
         let size = add(
             if single { "Size" } else { "Total size" },
-            Some(if has_folders {
-                format!("{}…", glib::format_size(base_bytes))
-            } else {
-                size_text(base_bytes)
+            drive.is_none().then(|| {
+                if has_folders {
+                    format!("{}…", glib::format_size(base_bytes))
+                } else {
+                    size_text(base_bytes)
+                }
             }),
         );
-        let contents = add("Contents", (single && has_folders).then(|| "…".to_owned()));
+        let contents = add(
+            "Contents",
+            (single && has_folders && drive.is_none()).then(|| "…".to_owned()),
+        );
         let dimensions = add(
             "Dimensions",
             single
@@ -196,14 +267,20 @@ impl Window {
         );
         let modified = add(
             "Modified",
-            single.then_some(first.mtime).flatten().and_then(date_text),
+            single
+                .then_some(first.mtime)
+                .flatten()
+                .filter(|_| drive.is_none())
+                .and_then(date_text),
         );
         let created = add("Created", None);
         let parent = first.path.parent().map(Path::to_path_buf);
         let same_parent = subjects
             .iter()
             .all(|s| s.path.parent() == parent.as_deref());
-        if let Some(parent) = parent.filter(|_| same_parent) {
+        if drive.is_some() {
+            add("Mounted at", Some(first.path.display().to_string()));
+        } else if let Some(parent) = parent.filter(|_| same_parent) {
             add("Location", Some(parent.display().to_string()));
         }
         page.append(&group);
@@ -223,6 +300,7 @@ impl Window {
             modified,
             created,
             camera,
+            usage,
             single_folder: single && first.kind == Kind::Folder,
             base_bytes,
             kind,
@@ -257,7 +335,7 @@ impl Window {
             move |_| cancel.store(true, Ordering::Relaxed)
         });
         let (tx, rx) = async_channel::unbounded();
-        let job = Job::new(&subjects);
+        let job = Job::new(&subjects, drive.is_some());
         let spawned = std::thread::Builder::new()
             .name("properties".into())
             .spawn(move || job.run(&tx, &cancel));
@@ -273,9 +351,14 @@ impl Window {
 }
 
 /// The thumbnail or icon and the name; for several items, how many.
-fn header(subjects: &[Subject]) -> gtk::Box {
+fn header(subjects: &[Subject], drive: Option<&Drive>) -> gtk::Box {
     let header = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    let title = if let [subject] = subjects {
+    let title = if let Some(drive) = drive {
+        let image = gtk::Image::from_gicon(&drive.icon);
+        image.set_pixel_size(96);
+        header.append(&image);
+        drive.name.clone()
+    } else if let [subject] = subjects {
         if let Some(texture) = &subject.texture {
             let (width, height) = (texture.width() as f32, texture.height() as f32);
             let scale = (PICTURE_EDGE / width.max(height)).min(1.0);
@@ -451,6 +534,11 @@ impl Rows {
             row.set_visible(true);
         };
         match update {
+            Update::Space { size, free } => {
+                if let Some(usage) = &self.usage {
+                    usage.show(size, free);
+                }
+            }
             Update::Modified(time) => {
                 if let Some(text) = date_text(time) {
                     set(&self.modified, text);
@@ -499,15 +587,139 @@ impl Rows {
     }
 }
 
+/// A drive's used and free space: a ring and the numbers beside it.
+struct Usage {
+    card: gtk::Box,
+    used_share: Rc<Cell<f64>>,
+    ring: gtk::DrawingArea,
+    percent: gtk::Label,
+    used: gtk::Label,
+    free: gtk::Label,
+    capacity: gtk::Label,
+}
+
+impl Usage {
+    /// Hidden until the numbers arrive.
+    fn new() -> Self {
+        let used_share = Rc::new(Cell::new(0.0));
+        let ring = gtk::DrawingArea::builder()
+            .content_width(104)
+            .content_height(104)
+            // Its color is the accent (style.css); the free part is a neutral gray.
+            .css_classes(["fv-usage-ring"])
+            .build();
+        ring.set_draw_func({
+            let used_share = used_share.clone();
+            move |area, cr, width, height| {
+                let line = 16.0;
+                let (cx, cy) = (f64::from(width) / 2.0, f64::from(height) / 2.0);
+                let radius = (f64::from(width.min(height)) - line) / 2.0;
+                cr.set_line_width(line);
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.15);
+                cr.arc(cx, cy, radius, 0.0, TAU);
+                let _ = cr.stroke();
+                let share = used_share.get();
+                if share > 0.0 {
+                    let color = area.color();
+                    cr.set_source_rgba(
+                        color.red().into(),
+                        color.green().into(),
+                        color.blue().into(),
+                        color.alpha().into(),
+                    );
+                    // Clockwise from the top.
+                    cr.arc(cx, cy, radius, -FRAC_PI_2, -FRAC_PI_2 + TAU * share);
+                    let _ = cr.stroke();
+                }
+            }
+        });
+        let percent = gtk::Label::builder()
+            .css_classes(["fv-usage-percent"])
+            .build();
+        let chart = gtk::Overlay::builder().child(&ring).build();
+        chart.add_overlay(&percent);
+
+        let legend = gtk::Grid::builder()
+            .column_spacing(10)
+            .row_spacing(6)
+            .valign(gtk::Align::Center)
+            .build();
+        let line = |row: i32, dot: Option<&str>, title: &str| {
+            if let Some(class) = dot {
+                let dot = gtk::Box::builder()
+                    .valign(gtk::Align::Center)
+                    .css_classes(["fv-usage-dot", class])
+                    .build();
+                legend.attach(&dot, 0, row, 1, 1);
+            }
+            let title = gtk::Label::builder()
+                .label(title)
+                .xalign(0.0)
+                .css_classes(["dim-label"])
+                .build();
+            legend.attach(&title, 1, row, 1, 1);
+            let value = gtk::Label::builder()
+                .xalign(1.0)
+                .selectable(true)
+                .css_classes(["numeric"])
+                .build();
+            legend.attach(&value, 2, row, 1, 1);
+            value
+        };
+        let used = line(0, Some("used"), "Used");
+        let free = line(1, Some("free"), "Free");
+        let capacity = line(2, None, "Capacity");
+
+        let card = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(24)
+            .halign(gtk::Align::Center)
+            .visible(false)
+            .build();
+        card.append(&chart);
+        card.append(&legend);
+        Self {
+            card,
+            used_share,
+            ring,
+            percent,
+            used,
+            free,
+            capacity,
+        }
+    }
+
+    fn show(&self, size: u64, free: u64) {
+        let used = size - free;
+        let share = used as f64 / size as f64;
+        self.used_share.set(share);
+        self.ring.queue_draw();
+        self.percent.set_text(&format!("{:.0}%", share * 100.0));
+        self.used.set_text(&glib::format_size(used));
+        self.free.set_text(&glib::format_size(free));
+        self.capacity.set_text(&glib::format_size(size));
+        self.card.set_visible(true);
+    }
+}
+
 /// The disk work for one dialog, on its own thread.
 struct Job {
     /// One item: its path, kind, format and whether its metadata is known.
     single: Option<(PathBuf, Kind, &'static str, bool)>,
     folders: Vec<PathBuf>,
+    /// A drive's root, whose space is wanted instead.
+    drive: Option<PathBuf>,
 }
 
 impl Job {
-    fn new(subjects: &[Subject]) -> Self {
+    fn new(subjects: &[Subject], is_drive: bool) -> Self {
+        if is_drive {
+            return Self {
+                single: None,
+                folders: Vec::new(),
+                drive: Some(subjects[0].path.clone()),
+            };
+        }
         let single = match subjects {
             [s] => Some((s.path.clone(), s.kind, s.format, s.meta.is_some())),
             _ => None,
@@ -517,13 +729,34 @@ impl Job {
             .filter(|s| s.kind == Kind::Folder)
             .map(|s| s.path.clone())
             .collect();
-        Self { single, folders }
+        Self {
+            single,
+            folders,
+            drive: None,
+        }
     }
 
     fn run(self, tx: &async_channel::Sender<Update>, cancel: &AtomicBool) {
         let send = |update| {
             let _ = tx.send_blocking(update);
         };
+        if let Some(path) = &self.drive {
+            // Through GIO, which also asks gvfs for phones and shares.
+            let info = gio::File::for_path(path).query_filesystem_info(
+                "filesystem::size,filesystem::free",
+                None::<&gio::Cancellable>,
+            );
+            if let Ok(info) = info {
+                let size = info.attribute_uint64("filesystem::size");
+                let free = info.attribute_uint64("filesystem::free");
+                if size > 0 {
+                    send(Update::Space {
+                        size,
+                        free: free.min(size),
+                    });
+                }
+            }
+        }
         if let Some((path, kind, format, has_meta)) = &self.single {
             if let Ok(metadata) = fs::metadata(path) {
                 let seconds = |time: std::io::Result<std::time::SystemTime>| {
