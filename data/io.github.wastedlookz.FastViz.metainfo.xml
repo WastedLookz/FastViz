@@ -31,15 +31,15 @@
   <screenshots>
     <screenshot type="default">
       <caption>Folder tree and thumbnail grid</caption>
-      <image>https://raw.githubusercontent.com/WastedLookz/FastViz/v0.8.1/data/screenshots/main.png</image>
+      <image>https://raw.githubusercontent.com/WastedLookz/FastViz/v0.9.0/data/screenshots/main.png</image>
     </screenshot>
     <screenshot>
       <caption>Fullscreen viewer with the info overlay</caption>
-      <image>https://raw.githubusercontent.com/WastedLookz/FastViz/v0.8.1/data/screenshots/viewer.png</image>
+      <image>https://raw.githubusercontent.com/WastedLookz/FastViz/v0.9.0/data/screenshots/viewer.png</image>
     </screenshot>
     <screenshot>
       <caption>Larger thumbnails</caption>
-      <image>https://raw.githubusercontent.com/WastedLookz/FastViz/v0.8.1/data/screenshots/grid.png</image>
+      <image>https://raw.githubusercontent.com/WastedLookz/FastViz/v0.9.0/data/screenshots/grid.png</image>
     </screenshot>
   </screenshots>
   <url type="homepage">https://github.com/WastedLookz/FastViz</url>
@@ -61,6 +61,17 @@
   </requires>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.9.0" date="2026-12-08">
+      <description>
+        <ul>
+          <li>Copying and moving files shows how far along it is at the bottom left: files and size done, time left, a progress bar and a cancel button</li>
+          <li>Cancelling stops at once: what is done stays, the item being copied is removed from the destination, and an item being moved stays where it was</li>
+          <li>Closing FastViz while files are being copied, moved or deleted asks first, and can cancel that and quit</li>
+          <li>Properties on a drive shows its used and free space as a ring chart, with its capacity, filesystem and where it is mounted</li>
+          <li>Folders in the folder tree can be moved to the Trash (right-click, or Delete) after a confirmation, with Undo</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.8.1" date="2026-12-07">
       <description>
         <ul>
